@@ -12,6 +12,8 @@ import { initialStatus, type SessionStatus } from "./sessionState.ts";
 // Seconds, as Claude Switch's script has them: a working session reports again every five
 // minutes and renews its claims every ten, and a refused card is tried again after ten.
 export const REPEAT_REPORT_MS = 300_000;
+/** How long the board keeps a claim that is not renewed. */
+export const CLAIM_LASTS_MS = 7_200_000;
 export const RENEW_CLAIM_MS = 600_000;
 export const RETRY_REFUSED_MS = 600_000;
 export const STALE_RETRY_MS = 60_000;
@@ -160,7 +162,9 @@ export function noteReport(
         session.cards.delete(id);
         // A card the agent just released or finished itself is not news to it.
         if (card.sent >= 0 && now - session.ownAt >= OWN_CHANGE_MS) {
-          session.notices.push({ card: card.card, notice: "gone" });
+          // A claim nobody renewed for as long as the board keeps one has simply run out.
+          const ranOut = now - card.renewedAt >= CLAIM_LASTS_MS;
+          session.notices.push({ card: card.card, notice: ranOut ? "expired" : "gone" });
         }
         return "gone";
       }

@@ -8,6 +8,7 @@ export type CardNotice =
   | "quiet"
   | "stop"
   | "gone"
+  | "expired"
   | "comment"
   | "changed"
   | "unseen"
@@ -33,6 +34,8 @@ export function cardNotice(card: string, notice: CardNotice, ownLabel?: string):
       return `On the shared DRG board, a person asked for ${x} back. Release it now with release_item and a handoff note, and do not finish it.`;
     case "gone":
       return `On the shared DRG board, this session no longer holds ${x}: a person may have closed it, moved it or given it to someone else. Read it with get_item before you go on, and do not take it again unless the person asks.`;
+    case "expired":
+      return `This session's claim on ${x} on the shared DRG board ran out while the session was not working, so the board no longer shows its work on it. If you go on with it, claim it again with claim_item under the label you used before; if somebody else holds it now, leave it and say so to the person.`;
     case "comment":
       return `On the shared DRG board, somebody commented on ${x}. Read the new comments with get_item before you go on.`;
     case "changed":

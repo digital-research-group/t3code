@@ -13,6 +13,7 @@ import {
 } from "./protocol.ts";
 import { statusOfThread } from "./sessionState.ts";
 import {
+  CLAIM_LASTS_MS,
   dueRenewals,
   dueReports,
   hasDue,
@@ -378,6 +379,27 @@ describe("what is due to the board", () => {
     expect(takeNotices(session)).toEqual([]);
     setStatus(session, "working", "");
     expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "gone" }]);
+  });
+
+  it("says that a claim ran out, not that a person moved the card, after two idle hours", () => {
+    const released = { kind: "ok", data: { taken: false, stale: false } } as const;
+    const session = held();
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    setStatus(session, "waiting", "turn");
+    noteReport(session, "pms", dueReports(session, 2000)[0]!, taken, 2000);
+    setStatus(session, "working", "");
+    const later = 2000 + CLAIM_LASTS_MS;
+    noteReport(session, "pms", dueReports(session, later)[0]!, released, later);
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "expired" }]);
+    expect(cardNotice("DRG-12", "expired")).toContain("ran out");
+
+    const soon = held();
+    noteReport(soon, "pms", dueReports(soon, 1000)[0]!, taken, 1000);
+    setStatus(soon, "waiting", "turn");
+    const minutes = 1000 + 20 * 60_000;
+    noteReport(soon, "pms", dueReports(soon, minutes)[0]!, released, minutes);
+    setStatus(soon, "working", "");
+    expect(takeNotices(soon)).toEqual([{ card: "DRG-12", notice: "gone" }]);
   });
 
   it("asks for a look by the clock only when a report, a repeat or a renewal is due", () => {
