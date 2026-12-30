@@ -20,10 +20,12 @@ import {
   dueRenewals,
   dueReports,
   holdCard,
+  loadSessions,
   newSession,
   noteLooks,
   noteRenewal,
   noteReport,
+  saveSessions,
   takeNotices,
   watchedCards,
   type TrackedSession,
@@ -33,6 +35,7 @@ import { cardNotice } from "@t3tools/board-sync/words";
 import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -48,6 +51,7 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -132,7 +136,25 @@ const make = Effect.gen(function* () {
   const since = yield* DateTime.now;
   const isNew = (at: DateTime.Utc) => DateTime.isGreaterThanOrEqualTo(at, since);
 
-  const sessions = new Map<ThreadId, TrackedSession>();
+  const stateFile = path.join((yield* ServerConfig.ServerConfig).stateDir, "board-sync.json");
+  const sessions = loadSessions(
+    yield* fileSystem.readFileString(stateFile).pipe(Effect.orElseSucceed(() => "[]")),
+    yield* Clock.currentTimeMillis,
+  ) as Map<ThreadId, TrackedSession>;
+  let saved = saveSessions(sessions);
+  // Written only when a card was taken or given up, never for a status.
+  const save = Effect.suspend(() => {
+    const contents = saveSessions(sessions);
+    if (contents === saved) return Effect.void;
+    saved = contents;
+    return writeFileStringAtomically({ filePath: stateFile, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("board sync: held cards could not be saved", { cause }),
+      ),
+    );
+  });
   const instances = new Map<ThreadId, ProviderInstanceId>();
   /** Tool items already read, so a later update of the same item is not a second claim. */
   const seenItems = new Set<string>();
@@ -374,6 +396,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (session.cards.size === 0 && session.notices.length === 0) sessions.delete(threadId);
+      yield* save;
       if (pause > 0) yield* Effect.sleep(`${Math.min(pause, 60)} seconds`);
     },
   );

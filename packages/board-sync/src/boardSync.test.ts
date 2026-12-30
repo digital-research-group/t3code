@@ -17,6 +17,7 @@ import {
   dueRenewals,
   dueReports,
   holdCard,
+  loadSessions,
   newSession,
   noteLooks,
   noteRenewal,
@@ -25,6 +26,7 @@ import {
   RENEW_CLAIM_MS,
   REPEAT_REPORT_MS,
   RETRY_REFUSED_MS,
+  saveSessions,
   takeNotices,
   watchedCards,
 } from "./tracker.ts";
@@ -376,5 +378,23 @@ describe("what is due to the board", () => {
     expect(takeNotices(session)).toEqual([]);
     applyEvent(session, { type: "promptSubmitted" });
     expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "gone" }]);
+  });
+
+  it("keeps held cards across a restart, and reports each once more", () => {
+    const session = held();
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    const restored = loadSessions(saveSessions(new Map([["thread:1", session]])), 5000);
+    const again = restored.get("thread:1")!;
+    expect(dueReports(again, 5000)[0]).toMatchObject({
+      card: "DRG-12",
+      label: "main-s1",
+      state: "working",
+      generation: session.generation,
+      seq: session.seq + 1,
+    });
+    expect(loadSessions("not json", 0).size).toBe(0);
+    expect(
+      loadSessions('[{"threadId":"t","cards":[{}],"generation":1,"seq":1,"state":"x"}]', 0).size,
+    ).toBe(0);
   });
 });

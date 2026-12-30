@@ -258,3 +258,75 @@ export function takeNotices(session: TrackedSession): ReadonlyArray<PendingNotic
   session.notices = [];
   return notices;
 }
+
+/** Held cards outlive a server restart: without them the board would show no signal. */
+export function saveSessions(sessions: ReadonlyMap<string, TrackedSession>): string {
+  return JSON.stringify(
+    [...sessions].map(([threadId, session]) => ({
+      threadId,
+      state: session.status.state,
+      reason: session.status.reason,
+      generation: session.generation,
+      seq: session.seq,
+      cards: [...session.cards.values()].map(({ connection, card, label }) => ({
+        connection,
+        card,
+        label,
+      })),
+    })),
+  );
+}
+
+const SAVED_STATES: ReadonlyArray<string> = ["working", "waiting", "blocked", "ended"];
+
+// A run cut short by the restart reports its own end; until then the status is the saved one.
+// Each card is reported once more, which also tells whether the board still holds it.
+export function loadSessions(text: string, now: number): Map<string, TrackedSession> {
+  const sessions = new Map<string, TrackedSession>();
+  let saved: unknown;
+  try {
+    saved = JSON.parse(text);
+  } catch {
+    return sessions;
+  }
+  if (!Array.isArray(saved)) return sessions;
+  for (const entry of saved as ReadonlyArray<Record<string, unknown> | null>) {
+    if (typeof entry?.threadId !== "string" || !Array.isArray(entry.cards)) continue;
+    if (typeof entry.generation !== "number" || typeof entry.seq !== "number") continue;
+    if (typeof entry.state !== "string" || !SAVED_STATES.includes(entry.state)) continue;
+    const session: TrackedSession = {
+      status: {
+        ...initialStatus,
+        state: entry.state as SessionStatus["state"],
+        reason: (typeof entry.reason === "string" ? entry.reason : "") as SessionStatus["reason"],
+      },
+      generation: entry.generation,
+      seq: entry.seq + 1,
+      cards: new Map(),
+      ownAt: now,
+      notices: [],
+    };
+    for (const card of entry.cards as ReadonlyArray<Record<string, unknown> | null>) {
+      if (
+        typeof card?.connection !== "string" ||
+        typeof card.card !== "string" ||
+        typeof card.label !== "string"
+      ) {
+        continue;
+      }
+      session.cards.set(cardId(card.connection, card.card), {
+        connection: card.connection,
+        card: card.card,
+        label: card.label,
+        sent: 0,
+        sentAt: 0,
+        renewedAt: now,
+        offAt: undefined,
+        saw: "",
+        askedBack: false,
+      });
+    }
+    if (session.cards.size > 0) sessions.set(entry.threadId, session);
+  }
+  return sessions;
+}

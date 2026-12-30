@@ -13,6 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -38,7 +39,8 @@ const run = (
   body: (
     sent: Array<Sent>,
     reporter: BoardSyncReporter.BoardSyncReporter["Service"],
-  ) => Effect.Effect<void>,
+    stateDir: string,
+  ) => Effect.Effect<void, never, FileSystem.FileSystem>,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -81,6 +83,11 @@ const run = (
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
       Layer.provide(
+        Layer.succeed(ServerConfig.ServerConfig, {
+          stateDir: directory,
+        } as unknown as ServerConfig.ServerConfig["Service"]),
+      ),
+      Layer.provide(
         Layer.succeed(ProjectionStore.ProjectionStoreV2, {
           getThread: () => Effect.succeed({ projectId: "project:board-sync" }),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
@@ -108,7 +115,7 @@ const run = (
       ),
     );
     yield* Effect.gen(function* () {
-      yield* body(sent, yield* BoardSyncReporter.BoardSyncReporter);
+      yield* body(sent, yield* BoardSyncReporter.BoardSyncReporter, directory);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
@@ -134,7 +141,7 @@ const settings = (keyFile: string) => ({
 });
 
 it.effect("reports a thread only once its agent claims a card, then each new status", () =>
-  run(settings, 0o600, (sent, reporter) =>
+  run(settings, 0o600, (sent, reporter, stateDir) =>
     Effect.gen(function* () {
       const completedAt = DateTime.add(yield* DateTime.now, { seconds: 2 });
       const ended = event("run.updated", {
@@ -163,6 +170,9 @@ it.effect("reports a thread only once its agent claims a card, then each new sta
       yield* reporter.flush(threadId);
       assert.strictEqual(sent.length, 3);
       assert.deepInclude(sent[2]?.args, { state: "waiting", reason: "turn" });
+      const fileSystem = yield* FileSystem.FileSystem;
+      const kept = yield* Effect.orDie(fileSystem.readFileString(`${stateDir}/board-sync.json`));
+      assert.include(kept, '"card":"DRG-12"');
     }),
   ),
 );
