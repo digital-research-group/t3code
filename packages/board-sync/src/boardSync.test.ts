@@ -387,13 +387,19 @@ describe("what is due to the board", () => {
     expect(dueReports(again, 5000)[0]).toMatchObject({
       card: "DRG-12",
       label: "main-s1",
-      state: "working",
-      generation: session.generation,
-      seq: session.seq + 1,
+      state: "waiting",
+      reason: "turn",
+      generation: 5000,
+      seq: 1,
     });
+    // A second restart before anything was sent still counts under a newer generation.
+    const twice = loadSessions(saveSessions(restored), 5000).get("thread:1")!;
+    expect(twice.generation).toBe(5001);
+    // A new status alone does not change what is kept.
+    const before = saveSessions(restored);
+    setStatus(again, "working", "");
+    expect(saveSessions(restored)).toBe(before);
     expect(loadSessions("not json", 0).size).toBe(0);
-    expect(
-      loadSessions('[{"threadId":"t","cards":[{}],"generation":1,"seq":1,"state":"x"}]', 0).size,
-    ).toBe(0);
+    expect(loadSessions('[{"threadId":"t","cards":[{}]}]', 0).size).toBe(0);
   });
 });

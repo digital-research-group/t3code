@@ -226,6 +226,9 @@ export function noteRenewal(
 
 /** The cards of one connection the board has taken a report for, which a look can follow. */
 export function watchedCards(session: TrackedSession, connection: string): ReadonlyArray<HeldCard> {
+  // Only a working thread can be told what a look shows, so a waiting one costs the board
+  // nothing. Waking a waiting thread for a change would start here, by dropping this line.
+  if (session.status.state !== "working") return [];
   return [...session.cards.values()].filter(
     (card) => card.connection === connection && card.offAt === undefined && card.sent >= 0,
   );
@@ -274,10 +277,7 @@ export function saveSessions(sessions: ReadonlyMap<string, TrackedSession>): str
   return JSON.stringify(
     [...sessions].map(([threadId, session]) => ({
       threadId,
-      state: session.status.state,
-      reason: session.status.reason,
       generation: session.generation,
-      seq: session.seq,
       cards: [...session.cards.values()].map(({ connection, card, label }) => ({
         connection,
         card,
@@ -287,10 +287,9 @@ export function saveSessions(sessions: ReadonlyMap<string, TrackedSession>): str
   );
 }
 
-const SAVED_STATES: ReadonlyArray<string> = ["working", "waiting", "blocked", "ended"];
-
-// A run cut short by the restart reports its own end; until then the status is the saved one.
-// Each card is reported once more, which also tells whether the board still holds it.
+// Only the cards are kept, so the file does not change with each status. A restarted server
+// counts its reports from one under a newer generation, which the board takes whatever number
+// the last one reached, and reports each card once more with the status read from the thread.
 export function loadSessions(text: string, now: number): Map<string, TrackedSession> {
   const sessions = new Map<string, TrackedSession>();
   let saved: unknown;
@@ -302,16 +301,11 @@ export function loadSessions(text: string, now: number): Map<string, TrackedSess
   if (!Array.isArray(saved)) return sessions;
   for (const entry of saved as ReadonlyArray<Record<string, unknown> | null>) {
     if (typeof entry?.threadId !== "string" || !Array.isArray(entry.cards)) continue;
-    if (typeof entry.generation !== "number" || typeof entry.seq !== "number") continue;
-    if (typeof entry.state !== "string" || !SAVED_STATES.includes(entry.state)) continue;
+    if (typeof entry.generation !== "number") continue;
     const session: TrackedSession = {
-      status: {
-        ...initialStatus,
-        state: entry.state as SessionStatus["state"],
-        reason: (typeof entry.reason === "string" ? entry.reason : "") as SessionStatus["reason"],
-      },
-      generation: entry.generation,
-      seq: entry.seq + 1,
+      status: { ...initialStatus, state: "waiting", reason: "turn" },
+      generation: Math.max(now, entry.generation + 1),
+      seq: 1,
       cards: new Map(),
       ownAt: now,
       notices: [],
