@@ -21,6 +21,7 @@ import {
   dueReports,
   hasDue,
   holdCard,
+  letGo,
   loadSessions,
   newSession,
   noteLooks,
@@ -79,6 +80,9 @@ const THREAD_GAP_MS = 500;
 const FIRST_RETRY_MS = 5000;
 const LONGEST_RETRY_MS = 300_000;
 const KEY_RETRY_MS = 60_000;
+/** A claim made while the board fails is asked about again for as long as a claim lasts there. */
+const CLAIM_WAIT_MS = 7_200_000;
+const SEEN_ITEMS_KEPT = 500;
 
 /** What one connection to the board is busy with. Each has its own sender and its own watcher. */
 interface Line {
@@ -212,6 +216,8 @@ const make = Effect.gen(function* () {
     if (answer.kind === "wait") {
       known.until = now + Math.min(answer.seconds ?? 60, 300) * 1000;
     } else if (answer.kind === "retry") {
+      // Calls that fail together are one failure of the board, not several in a row.
+      if (now < known.until) return;
       known.until = now + Math.min(FIRST_RETRY_MS * 2 ** known.failures, LONGEST_RETRY_MS);
       known.failures += 1;
     } else {
@@ -334,19 +340,29 @@ const make = Effect.gen(function* () {
   ) {
     const boards = turnedOnBoards(settings);
     if (boards.has(claim.askedBoard)) return "yes";
-    let sure = true;
-    for (const board of boards) {
-      const answer = yield* call(name, "team_status", { remote: board });
-      if (answer.kind !== "ok") sure = false;
-      else if (listsCard(answer.data, claim.card, claim.label)) return "yes";
+    const giveUpAt = (yield* Clock.currentTimeMillis) + CLAIM_WAIT_MS;
+    while (true) {
+      let refused = false;
+      let failed = false;
+      for (const board of boards) {
+        const answer = yield* call(name, "team_status", { remote: board });
+        if (answer.kind === "stop") refused = true;
+        else if (answer.kind !== "ok") failed = true;
+        else if (listsCard(answer.data, claim.card, claim.label)) return "yes";
+      }
+      const now = yield* Clock.currentTimeMillis;
+      // A board that could not be asked leaves the answer open, and nothing is said on a guess.
+      if (!failed || now >= giveUpAt) return refused || failed ? "unknown" : "no";
+      yield* Effect.sleep(Math.max(line(name).until - now, 1000));
     }
-    // A board that could not be asked leaves the answer open, and nothing is said on a guess.
-    return sure ? "no" : "unknown";
   });
 
-  // Steered into the running turn in fixed words. A thread that waits is not woken for it.
+  // Steered into the running turn in fixed words. With no turn to steer the message would start
+  // one, so a thread whose turn is over is told nothing. Returns whether it was told.
   const say = Effect.fnUntraced(function* (threadId: ThreadId, text: string) {
     const now = yield* Clock.currentTimeMillis;
+    const shell = yield* projections.getThreadShell(threadId);
+    if (shell?.status !== "running") return false;
     const thread = yield* projections.getThread(threadId);
     yield* threads.sendToThread({
       projectId: thread.projectId,
@@ -359,12 +375,22 @@ const make = Effect.gen(function* () {
       createdBy: "system",
       creationSource: "server",
     });
+    return true;
   });
   const tell = (threadId: ThreadId, session: TrackedSession) => {
     const notices = takeNotices(session);
-    return notices.length === 0
-      ? Effect.void
-      : say(threadId, notices.map(({ card, notice }) => cardNotice(card, notice)).join(" "));
+    if (notices.length === 0) return Effect.void;
+    const text = notices.map(({ card, notice }) => cardNotice(card, notice)).join(" ");
+    return say(threadId, text).pipe(
+      Effect.catchCause((cause) =>
+        Effect.as(
+          Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
+          false,
+        ),
+      ),
+      // What did not reach the agent is said at its next working moment.
+      Effect.map((told) => void (told || session.notices.unshift(...notices))),
+    );
   };
   // A claim the board will not show is said once, since the Claude Switch hook is quiet here.
   const sayUnreported = (threadId: ThreadId, text: string) =>
@@ -505,11 +531,7 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    yield* tell(threadId, session).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
-      ),
-    );
+    yield* tell(threadId, session);
     // A deleted thread is let go once every card has been told that it ended, or refuses to be.
     const owed = [...session.cards.values()].some(
       (card) => card.offAt === undefined && card.sent < session.seq,
@@ -546,7 +568,11 @@ const make = Effect.gen(function* () {
         if (gap > 0) yield* Effect.sleep(gap);
         known.pending.delete(threadId);
         flushedAt.set(threadId, yield* Clock.currentTimeMillis);
-        yield* flushLine(threadId, name);
+        yield* flushLine(threadId, name).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("board sync could not report a thread", { threadId, cause }),
+          ),
+        );
         // What the board was given time for is sent when that time is over.
         const session = sessions.get(threadId);
         if (known.until > (yield* Clock.currentTimeMillis) && session && hasDue(session, now)) {
@@ -605,6 +631,7 @@ const make = Effect.gen(function* () {
         if (item.completedAt === null || !isNew(item.completedAt)) return;
         if (!item.toolName.startsWith("mcp__") || seenItems.has(item.id)) return;
         seenItems.add(item.id);
+        if (seenItems.size > SEEN_ITEMS_KEPT) seenItems.delete(seenItems.values().next().value!);
         const reading = readClaim(item.toolName, item.input, item.output);
         if (reading.kind === "claimed") {
           const settings = yield* readSettings;
@@ -625,7 +652,9 @@ const make = Effect.gen(function* () {
           const turnedOn = yield* onTurnedOnBoard(settings, name, reading.claim);
           if (turnedOn !== "yes") {
             yield* Effect.logInfo(
-              "board sync: a card was claimed on a board that is not turned on",
+              turnedOn === "no"
+                ? "board sync: a card was claimed on a board that is not turned on"
+                : "board sync: the board could not be asked about a claimed card",
               { threadId: event.threadId },
             );
             if (turnedOn === "no") yield* sayUnreported(event.threadId, NOT_TURNED_ON);
@@ -634,6 +663,10 @@ const make = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           const session = sessions.get(event.threadId) ?? newSession(now);
           sessions.set(event.threadId, session);
+          // The thread that claimed a card last speaks for it; two would overwrite each other.
+          for (const [other, held] of sessions) {
+            if (other !== event.threadId) letGo(held, reading.claim, name);
+          }
           holdCard(session, reading.claim, name, now);
           return yield* lookAgain(event.threadId);
         }
@@ -662,13 +695,23 @@ const make = Effect.gen(function* () {
     function* () {
       const quiet = <A, E, R>(what: string, effect: Effect.Effect<A, E, R>) =>
         effect.pipe(Effect.catchCause((cause) => Effect.logWarning(what, { cause })));
+      const scope = yield* Effect.scope;
+      // One bad event is logged and passed over. Only a finished connector call may ask the
+      // board, so it gets a fiber of its own and holds up no other event.
+      const handled = (event: OrchestrationV2DomainEvent) => {
+        const work = quiet("board sync could not read an event", handle(event));
+        return event.type === "turn-item.updated" &&
+          event.payload.type === "dynamic_tool" &&
+          event.payload.completedAt !== null
+          ? Effect.asVoid(Effect.forkIn(work, scope))
+          : work;
+      };
       yield* forkParked(
         quiet(
           "board sync event stream failed",
-          Stream.runForEach(engine.streamDomainEvents, handle),
+          Stream.runForEach(engine.streamDomainEvents, handled),
         ),
       );
-      const scope = yield* Effect.scope;
       launch = (effect) =>
         Effect.asVoid(
           Effect.forkIn(withoutParentSpan(quiet("board sync sender failed", effect)), scope),

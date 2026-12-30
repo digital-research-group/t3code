@@ -102,6 +102,12 @@ export function holdCard(
   session.seq += 1;
 }
 
+/** Drops a card another thread of this server has claimed again under the same label. */
+export function letGo(session: TrackedSession, claim: Claim, connection: string): void {
+  const id = cardId(connection, claim.card);
+  if (session.cards.get(id)?.label === claim.label) session.cards.delete(id);
+}
+
 /** Marks every held card as unreported, for a call that may have given one back. */
 export function askAgain(session: TrackedSession): void {
   if (session.cards.size > 0) session.seq += 1;
@@ -281,9 +287,10 @@ export function noteLooks(
   return reportAgain;
 }
 
-/** What to tell the agent now: only while it works, so an idle thread is never woken. */
+/** What to tell the agent now: only during a turn, so an idle thread is never woken. */
 export function takeNotices(session: TrackedSession): ReadonlyArray<PendingNotice> {
-  if (session.status.state !== "working" || session.notices.length === 0) return [];
+  const inTurn = session.status.state === "working" && session.status.reason === "";
+  if (!inTurn || session.notices.length === 0) return [];
   const notices = session.notices;
   session.notices = [];
   return notices;

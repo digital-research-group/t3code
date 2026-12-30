@@ -251,6 +251,7 @@ it.effect("reports nothing for a card on a board no project is turned on for, an
     (sent, reporter) =>
       Effect.gen(function* () {
         told.length = 0;
+        shell = { status: "running", pendingRuntimeRequest: null };
         yield* reporter.handle(yield* claimEvent);
         yield* reporter.flush(threadId);
         assert.deepStrictEqual(sent, []);
