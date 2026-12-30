@@ -9,15 +9,22 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as BoardSyncReporter from "./BoardSyncReporter.ts";
 
 const HOOK_KEY = `pmhk_${"k".repeat(24)}`;
 const threadId = ThreadId.make("thread:board-sync");
+
+/** Messages steered into the thread, and what the board answers to a heartbeat. */
+const told: Array<{ readonly text: string; readonly mode: string }> = [];
+let heartbeat: object = {};
 
 interface Sent {
   readonly authorization: string | undefined;
@@ -58,7 +65,9 @@ const run = (
         const data =
           params.name === "team_status"
             ? { cards: [{ key: "DRG-12", label: "main-s1" }] }
-            : { ok: true };
+            : params.name === "heartbeat"
+              ? heartbeat
+              : { ok: true };
         const reply = { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
         return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(reply)));
       }),
@@ -71,6 +80,17 @@ const run = (
         } as unknown as Orchestrator.OrchestratorV2["Service"]),
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
+      Layer.provide(
+        Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getThread: () => Effect.succeed({ projectId: "project:board-sync" }),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+      ),
+      Layer.provide(
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          sendToThread: (input: { readonly text: string; readonly mode: string }) =>
+            Effect.sync(() => void told.push({ text: input.text, mode: input.mode })),
+        } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+      ),
       Layer.provide(
         Layer.succeed(ProcessRunner.ProcessRunner, {
           run: (input) =>
@@ -143,6 +163,26 @@ it.effect("reports a thread only once its agent claims a card, then each new sta
       yield* reporter.flush(threadId);
       assert.strictEqual(sent.length, 3);
       assert.deepInclude(sent[2]?.args, { state: "waiting", reason: "turn" });
+    }),
+  ),
+);
+
+it.effect("tells a working agent, in fixed words, that a person asked for the card back", () =>
+  run(settings, 0o600, (_sent, reporter) =>
+    Effect.gen(function* () {
+      told.length = 0;
+      heartbeat = { stop: ["DRG-12"] };
+      yield* reporter.handle(yield* claimEvent);
+      yield* reporter.flush(threadId);
+      assert.deepStrictEqual(told, []);
+      yield* TestClock.adjust("11 minutes");
+      yield* reporter.flush(threadId);
+      assert.strictEqual(told.length, 1);
+      assert.strictEqual(told[0]?.mode, "steer");
+      assert.include(told[0]?.text, "a person asked for card DRG-12 back");
+      yield* TestClock.adjust("11 minutes");
+      yield* reporter.flush(threadId);
+      assert.strictEqual(told.length, 1);
     }),
   ),
 );

@@ -1,5 +1,12 @@
 import type { Claim } from "./claim.ts";
-import type { BoardAnswer, ReportSessionArgs, ReportSessionResult } from "./protocol.ts";
+import type { CardLook } from "./watch.ts";
+import type { CardNotice } from "./words.ts";
+import type {
+  BoardAnswer,
+  HeartbeatResult,
+  ReportSessionArgs,
+  ReportSessionResult,
+} from "./protocol.ts";
 import {
   initialStatus,
   nextStatus,
@@ -12,6 +19,8 @@ import {
 export const REPEAT_REPORT_MS = 300_000;
 export const RENEW_CLAIM_MS = 600_000;
 export const RETRY_REFUSED_MS = 600_000;
+// A change on the board this soon after the agent's own call there is taken for its own.
+export const OWN_CHANGE_MS = 90_000;
 
 export interface HeldCard {
   readonly connection: string;
@@ -23,6 +32,14 @@ export interface HeldCard {
   renewedAt: number;
   /** The board refused this card; nothing is sent until `RETRY_REFUSED_MS` has passed. */
   offAt: number | undefined;
+  /** What the last look at the board showed for this card. */
+  saw: string;
+  askedBack: boolean;
+}
+
+export interface PendingNotice {
+  readonly card: string;
+  readonly notice: CardNotice;
 }
 
 export interface TrackedSession {
@@ -30,6 +47,10 @@ export interface TrackedSession {
   readonly generation: number;
   seq: number;
   readonly cards: Map<string, HeldCard>;
+  /** When the agent last called the board's connector itself. */
+  ownAt: number;
+  /** What the agent is to be told at its next working moment. */
+  notices: Array<PendingNotice>;
 }
 
 export type CardOutcome = "kept" | "gone" | "refused" | "unsent";
@@ -37,7 +58,14 @@ export type CardOutcome = "kept" | "gone" | "refused" | "unsent";
 export const cardId = (connection: string, card: string) => `${connection} ${card}`;
 
 export function newSession(now: number): TrackedSession {
-  return { status: initialStatus, generation: now, seq: 0, cards: new Map() };
+  return {
+    status: initialStatus,
+    generation: now,
+    seq: 0,
+    cards: new Map(),
+    ownAt: now,
+    notices: [],
+  };
 }
 
 const isAsking = (status: SessionStatus) =>
@@ -66,7 +94,10 @@ export function holdCard(
     sentAt: 0,
     renewedAt: now,
     offAt: undefined,
+    saw: "",
+    askedBack: false,
   });
+  session.ownAt = now;
   // A wait for a permission or an answer, for another tool or a subagent, stands.
   if (!isAsking(session.status)) {
     session.status = { ...session.status, state: "working", reason: "" };
@@ -124,6 +155,10 @@ export function noteReport(
     case "ok":
       if (!answer.data.taken && !answer.data.stale) {
         session.cards.delete(id);
+        // A card the agent just released or finished itself is not news to it.
+        if (card.sent >= 0 && now - session.ownAt >= OWN_CHANGE_MS) {
+          session.notices.push({ card: card.card, notice: "gone" });
+        }
         return "gone";
       }
       if (sent.seq > card.sent) card.sent = sent.seq;
@@ -158,20 +193,68 @@ export function noteRenewal(
   session: TrackedSession,
   connection: string,
   cards: ReadonlyArray<string>,
-  lost: ReadonlyMap<string, string>,
+  answer: HeartbeatResult,
   now: number,
-): ReadonlyArray<string> {
-  const takenOver: string[] = [];
+): void {
   for (const key of cards) {
     const id = cardId(connection, key);
     const card = session.cards.get(id);
     if (!card) continue;
-    if (lost.get(key) === "taken over") {
+    const lost = answer.lost.get(key);
+    if (lost === "taken over") {
       session.cards.delete(id);
-      takenOver.push(key);
-    } else {
-      card.renewedAt = now;
+      session.notices.push({ card: key, notice: "taken" });
+      continue;
+    }
+    card.renewedAt = now;
+    if ((answer.stop.has(key) || lost === "stopped") && !card.askedBack) {
+      card.askedBack = true;
+      session.notices.push({ card: key, notice: "stop" });
     }
   }
-  return takenOver;
+}
+
+/** The cards of one connection the board has taken a report for, which a look can follow. */
+export function watchedCards(session: TrackedSession, connection: string): ReadonlyArray<HeldCard> {
+  return [...session.cards.values()].filter(
+    (card) => card.connection === connection && card.offAt === undefined && card.sent >= 0,
+  );
+}
+
+/** Notes what a look at the board showed. Returns true when a card must be reported again. */
+export function noteLooks(
+  session: TrackedSession,
+  connection: string,
+  looks: ReadonlyArray<CardLook>,
+  now: number,
+): boolean {
+  let reportAgain = false;
+  for (const look of looks) {
+    const card = session.cards.get(cardId(connection, look.card));
+    if (!card || card.label !== look.label) continue;
+    card.saw = look.saw;
+    if (look.news === "gone") {
+      // The board's answer to one more report says that it is gone, and drops the card.
+      card.sent = Math.max(0, session.seq - 1);
+      reportAgain = true;
+    } else if (look.news === "askedBack") {
+      if (!card.askedBack) {
+        card.askedBack = true;
+        session.notices.push({ card: card.card, notice: "stop" });
+      }
+    } else if (look.news === "comment") {
+      session.notices.push({ card: card.card, notice: "comment" });
+    } else if (look.news === "changed" && now - session.ownAt >= OWN_CHANGE_MS) {
+      session.notices.push({ card: card.card, notice: "changed" });
+    }
+  }
+  return reportAgain;
+}
+
+/** What to tell the agent now: only while it works, so an idle thread is never woken. */
+export function takeNotices(session: TrackedSession): ReadonlyArray<PendingNotice> {
+  if (session.status.state !== "working" || session.notices.length === 0) return [];
+  const notices = session.notices;
+  session.notices = [];
+  return notices;
 }

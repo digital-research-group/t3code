@@ -1,11 +1,14 @@
 import { mayHaveLetGo, readClaim } from "@t3tools/board-sync/claim";
 import {
   isBoardUrl,
+  isEtag,
   listsCard,
   readHeartbeat,
   readReportSession,
+  readTeamStatus,
   readToolCall,
   reportSessionArgs,
+  teamStatusPath,
   toolCallBody,
   turnedOnBoards,
   type BoardAnswer,
@@ -18,11 +21,16 @@ import {
   dueReports,
   holdCard,
   newSession,
+  noteLooks,
   noteRenewal,
   noteReport,
+  takeNotices,
+  watchedCards,
   type TrackedSession,
 } from "@t3tools/board-sync/tracker";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { readLook } from "@t3tools/board-sync/watch";
+import { cardNotice } from "@t3tools/board-sync/words";
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -41,6 +49,8 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 
@@ -51,6 +61,12 @@ const SECURITY = "/usr/bin/security";
 const KEY_KEPT_MS = 600_000;
 const CALL_TIMEOUT = "20 seconds";
 const TICK = "30 seconds";
+// The board holds a look open this long and answers at once when a card changes. One that does
+// not hold it answers at once every time, and is then asked every ten seconds.
+const HOLD_SECONDS = 20;
+const LOOK_TIMEOUT = "28 seconds";
+const LOOK_PAUSE = "10 seconds";
+const HELD_AT_LEAST_MS = 2000;
 
 interface Connection {
   readonly url: string;
@@ -109,6 +125,8 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const http = yield* HttpClient.HttpClient;
   const processRunner = yield* ProcessRunner.ProcessRunner;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const home = yield* HostProcess.HomeDirectory;
   const environment = yield* HostProcess.Environment;
   const since = yield* DateTime.now;
@@ -228,6 +246,89 @@ const make = Effect.gen(function* () {
     return false;
   });
 
+  // Steered into the running turn in fixed words. A thread that waits is not woken for it.
+  const tell = Effect.fnUntraced(function* (threadId: ThreadId, session: TrackedSession) {
+    const notices = takeNotices(session);
+    if (notices.length === 0) return;
+    const now = yield* Clock.currentTimeMillis;
+    const thread = yield* projections.getThread(threadId);
+    yield* threads.sendToThread({
+      projectId: thread.projectId,
+      commandId: CommandId.make(`board-sync:${threadId}:${now}`),
+      threadId,
+      messageId: MessageId.make(`message:board-sync:${threadId}:${now}`),
+      text: notices.map(({ card, notice }) => cardNotice(card, notice)).join(" "),
+      attachments: [],
+      mode: "steer",
+      createdBy: "system",
+      creationSource: "server",
+    });
+  });
+
+  const etags = new Map<string, string>();
+
+  /** One look at the board for every card held through a connection. Returns how long it took. */
+  const look = Effect.fnUntraced(function* (name: string) {
+    const startedAt = yield* Clock.currentTimeMillis;
+    const watched = [...sessions].flatMap(([threadId, session]) =>
+      watchedCards(session, name).map((card) => ({ threadId, session, card })),
+    );
+    const target = watched.length > 0 ? yield* connection(name) : undefined;
+    if (!target) return { held: false, pauseSeconds: 0 };
+    const path = teamStatusPath([...new Set(watched.map(({ card }) => card.label))], HOLD_SECONDS);
+    const etag = etags.get(`${name} ${path}`) ?? "";
+    const request = HttpClientRequest.get(`${target.url}${path}`).pipe(
+      HttpClientRequest.bearerToken(target.key),
+      isEtag(etag) ? HttpClientRequest.setHeader("if-none-match", etag) : (self) => self,
+    );
+    const answer = yield* http.execute(request).pipe(
+      Effect.flatMap((response) =>
+        Effect.map(response.text, (body) =>
+          readTeamStatus({
+            status: response.status,
+            body,
+            etag: response.headers["etag"],
+            retryAfter: response.headers["retry-after"],
+            sentEtag: isEtag(etag),
+          }),
+        ),
+      ),
+      Effect.timeout(LOOK_TIMEOUT),
+      Effect.orElseSucceed(() => ({ kind: "retry", why: "no connection" }) as const),
+    );
+    const took = (yield* Clock.currentTimeMillis) - startedAt;
+    if (answer.kind === "wait") return { held: false, pauseSeconds: Math.min(answer.seconds, 60) };
+    if (answer.kind === "stop") connections.delete(name);
+    if (answer.kind !== "ok")
+      return { held: answer.kind === "same" && took >= HELD_AT_LEAST_MS, pauseSeconds: 0 };
+    etags.set(`${name} ${path}`, answer.data.etag);
+    const now = yield* Clock.currentTimeMillis;
+    for (const [threadId, session] of sessions) {
+      const mine = watchedCards(session, name);
+      const looks = readLook(answer.data.body, mine) ?? [];
+      const reportAgain = noteLooks(session, name, looks, now);
+      if (reportAgain || session.notices.length > 0) yield* Queue.offer(wake, threadId);
+    }
+    return { held: took >= HELD_AT_LEAST_MS, pauseSeconds: 0 };
+  });
+
+  const watch = Effect.gen(function* () {
+    const names = new Set(
+      [...sessions.values()].flatMap((session) =>
+        [...session.cards.values()].map((card) => card.connection),
+      ),
+    );
+    let held = names.size > 0;
+    let pauseSeconds = 0;
+    for (const name of names) {
+      const result = yield* look(name);
+      held = held && result.held;
+      pauseSeconds = Math.max(pauseSeconds, result.pauseSeconds);
+    }
+    if (pauseSeconds > 0) yield* Effect.sleep(`${pauseSeconds} seconds`);
+    else if (!held) yield* Effect.sleep(LOOK_PAUSE);
+  });
+
   const flush: BoardSyncReporter["Service"]["flush"] = Effect.fn("BoardSyncReporter.flush")(
     function* (threadId) {
       const session = sessions.get(threadId);
@@ -263,11 +364,16 @@ const make = Effect.gen(function* () {
           session,
           name,
           cards,
-          readHeartbeat(answer.data).lost,
+          readHeartbeat(answer.data),
           yield* Clock.currentTimeMillis,
         );
       }
-      if (session.cards.size === 0) sessions.delete(threadId);
+      yield* tell(threadId, session).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
+        ),
+      );
+      if (session.cards.size === 0 && session.notices.length === 0) sessions.delete(threadId);
       if (pause > 0) yield* Effect.sleep(`${Math.min(pause, 60)} seconds`);
     },
   );
@@ -351,6 +457,7 @@ const make = Effect.gen(function* () {
         }
         const session = sessions.get(event.threadId);
         if (!session) return;
+        session.ownAt = yield* Clock.currentTimeMillis;
         if (mayHaveLetGo(item.toolName, item.input) !== undefined) {
           askAgain(session);
           yield* Queue.offer(wake, event.threadId);
@@ -381,6 +488,7 @@ const make = Effect.gen(function* () {
       yield* forkParked(
         quiet("board sync sender failed", Effect.forever(Effect.flatMap(Queue.take(wake), flush))),
       );
+      yield* forkParked(quiet("board sync watch failed", Effect.forever(watch)));
       yield* forkParked(
         quiet(
           "board sync timer failed",

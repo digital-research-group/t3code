@@ -18,11 +18,15 @@ import {
   dueReports,
   holdCard,
   newSession,
+  noteLooks,
   noteRenewal,
   noteReport,
+  OWN_CHANGE_MS,
   RENEW_CLAIM_MS,
   REPEAT_REPORT_MS,
   RETRY_REFUSED_MS,
+  takeNotices,
+  watchedCards,
 } from "./tracker.ts";
 import { readLook } from "./watch.ts";
 import { cardNotice } from "./words.ts";
@@ -320,11 +324,57 @@ describe("what is due to the board", () => {
     expect(dueRenewals(session, 1000 + RENEW_CLAIM_MS).size).toBe(0);
     noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
     expect([...dueRenewals(session, 1000 + RENEW_CLAIM_MS)]).toEqual([["pms", ["DRG-12"]]]);
-    expect(noteRenewal(session, "pms", ["DRG-12"], new Map(), 700_000)).toEqual([]);
+    const none = { lost: new Map<string, string>(), stop: new Set<string>() };
+    noteRenewal(session, "pms", ["DRG-12"], none, 700_000);
     expect(dueRenewals(session, 700_001).size).toBe(0);
-    expect(
-      noteRenewal(session, "pms", ["DRG-12"], new Map([["DRG-12", "taken over"]]), 800_000),
-    ).toEqual(["DRG-12"]);
+    noteRenewal(session, "pms", ["DRG-12"], { ...none, stop: new Set(["DRG-12"]) }, 750_000);
+    noteRenewal(session, "pms", ["DRG-12"], { ...none, stop: new Set(["DRG-12"]) }, 760_000);
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "stop" }]);
+    const lost = { ...none, lost: new Map([["DRG-12", "taken over"]]) };
+    noteRenewal(session, "pms", ["DRG-12"], lost, 800_000);
     expect(session.cards.size).toBe(0);
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "taken" }]);
+  });
+
+  it("tells the agent what a person did on the board, but not what it did itself", () => {
+    const session = held();
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    const look = (news: "comment" | "changed" | "askedBack" | "gone") => [
+      { card: "DRG-12", label: "main-s1", saw: news, news },
+    ];
+    expect(watchedCards(session, "pms")).toHaveLength(1);
+    expect(noteLooks(session, "pms", look("changed"), 2000)).toBe(false);
+    expect(takeNotices(session)).toEqual([]);
+    noteLooks(session, "pms", look("changed"), 1000 + OWN_CHANGE_MS);
+    noteLooks(session, "pms", look("comment"), 1000 + OWN_CHANGE_MS);
+    noteLooks(session, "pms", look("askedBack"), 1000 + OWN_CHANGE_MS);
+    noteLooks(session, "pms", look("askedBack"), 1000 + OWN_CHANGE_MS);
+    expect(takeNotices(session).map((notice) => notice.notice)).toEqual([
+      "changed",
+      "comment",
+      "stop",
+    ]);
+  });
+
+  it("holds a notice until the agent works again, and reports once more for a card that is gone", () => {
+    const session = held();
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    const later = 1000 + OWN_CHANGE_MS;
+    expect(
+      noteLooks(
+        session,
+        "pms",
+        [{ card: "DRG-12", label: "main-s1", saw: "gone", news: "gone" }],
+        later,
+      ),
+    ).toBe(true);
+    const [again] = dueReports(session, later);
+    const gone = { kind: "ok", data: { taken: false, stale: false } } as const;
+    expect(noteReport(session, "pms", again!, gone, later)).toBe("gone");
+    expect(takeNotices(session)).toEqual([]);
+    applyEvent(session, { type: "promptSubmitted" });
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "gone" }]);
   });
 });

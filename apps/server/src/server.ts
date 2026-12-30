@@ -863,7 +863,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Effect.gen(function* () {
       yield* (yield* BoardSyncReporter.BoardSyncReporter).start();
     }),
-  ).pipe(Layer.provide(BoardSyncReporter.layer)),
+  ).pipe(Layer.provide(BoardSyncReporter.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,
