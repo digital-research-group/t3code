@@ -39,16 +39,21 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const HOOK_KEY = /^pmhk_[\w-]{20,200}$/;
 const ENV_NAME = /^\w+$/;
+const KEYCHAIN_ITEM = /^[\w.@ -]{1,100}$/;
+const SECURITY = "/usr/bin/security";
+const KEY_KEPT_MS = 600_000;
 const CALL_TIMEOUT = "20 seconds";
 const TICK = "30 seconds";
 
 interface Connection {
   readonly url: string;
   readonly key: string;
+  readonly readAt: number;
 }
 
 type Settings = Record<string, unknown>;
@@ -101,6 +106,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const http = yield* HttpClient.HttpClient;
+  const processRunner = yield* ProcessRunner.ProcessRunner;
   const home = yield* HostProcess.HomeDirectory;
   const environment = yield* HostProcess.Environment;
   const since = yield* DateTime.now;
@@ -111,6 +117,8 @@ const make = Effect.gen(function* () {
   /** Tool items already read, so a later update of the same item is not a second claim. */
   const seenItems = new Set<string>();
   const wake = yield* Queue.unbounded<ThreadId>();
+  /** A Keychain lookup starts a process, so a key is kept ten minutes, or until the board refuses it. */
+  const connections = new Map<string, Connection>();
 
   const settingsFile =
     environment.TEAM_REPORT_CONFIG ?? path.join(home, ".claude", "team-report.json");
@@ -134,7 +142,28 @@ const make = Effect.gen(function* () {
     return yield* fileSystem.readFileString(full);
   });
 
+  // A locked Keychain asks the person and waits; the lookup is given ten seconds.
+  const readKeychain = (item: string, account: unknown) =>
+    processRunner
+      .run({
+        command: SECURITY,
+        args: [
+          "find-generic-password",
+          "-s",
+          item,
+          ...(typeof account === "string" && KEYCHAIN_ITEM.test(account) ? ["-a", account] : []),
+          "-w",
+        ],
+        timeout: "10 seconds",
+        maxOutputBytes: 1024,
+      })
+      .pipe(Effect.map((result) => (result.code === 0 ? result.stdout : "")));
+
   const connection = Effect.fnUntraced(function* (name: string) {
+    const now = yield* Clock.currentTimeMillis;
+    const kept = connections.get(name);
+    if (kept && now - kept.readAt < KEY_KEPT_MS) return kept;
+    connections.delete(name);
     const settings = yield* readSettings;
     const entry = record(record(settings?.connections)?.[name]);
     if (!settings || !entry) return undefined;
@@ -145,9 +174,16 @@ const make = Effect.gen(function* () {
         ? (environment[entry.env] ?? "")
         : typeof entry.file === "string"
           ? yield* readKeyFile(entry.file).pipe(Effect.orElseSucceed(() => ""))
-          : "";
+          : typeof entry.keychain === "string" && KEYCHAIN_ITEM.test(entry.keychain)
+            ? yield* readKeychain(entry.keychain, entry.account).pipe(
+                Effect.orElseSucceed(() => ""),
+              )
+            : "";
     const key = raw.trim();
-    return HOOK_KEY.test(key) ? ({ url, key } satisfies Connection) : undefined;
+    if (!HOOK_KEY.test(key)) return undefined;
+    const read = { url, key, readAt: now } satisfies Connection;
+    connections.set(name, read);
+    return read;
   });
 
   const call = Effect.fnUntraced(function* (

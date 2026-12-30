@@ -13,6 +13,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as BoardSyncReporter from "./BoardSyncReporter.ts";
 
 const HOOK_KEY = `pmhk_${"k".repeat(24)}`;
@@ -66,6 +67,21 @@ const run = (
         } as unknown as Orchestrator.OrchestratorV2["Service"]),
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
+      Layer.provide(
+        Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: (input) =>
+            Effect.succeed({
+              stdout: input.args.includes("pms-hook-key") ? `${HOOK_KEY}\n` : "",
+              stderr: "",
+              code: input.args.includes("pms-hook-key") ? 0 : 44,
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            } as ProcessRunner.ProcessRunOutput),
+        }),
+      ),
     );
     yield* Effect.gen(function* () {
       yield* body(sent, yield* BoardSyncReporter.BoardSyncReporter);
@@ -129,6 +145,22 @@ it.effect("sends nothing with a key file that others can read", () =>
       yield* reporter.flush(threadId);
       assert.deepStrictEqual(sent, []);
     }),
+  ),
+);
+
+it.effect("reads the hook key from the Keychain", () =>
+  run(
+    () => ({
+      url: "https://pm.example.com/api/v1/platform-mcp",
+      connections: { pms: { keychain: "pms-hook-key" } },
+    }),
+    0o600,
+    (sent, reporter) =>
+      Effect.gen(function* () {
+        yield* reporter.handle(yield* claimEvent);
+        yield* reporter.flush(threadId);
+        assert.strictEqual(sent[0]?.authorization, `Bearer ${HOOK_KEY}`);
+      }),
   ),
 );
 
