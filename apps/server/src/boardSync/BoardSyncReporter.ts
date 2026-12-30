@@ -13,9 +13,8 @@ import {
   turnedOnBoards,
   type BoardAnswer,
 } from "@t3tools/board-sync/protocol";
-import type { SessionEvent } from "@t3tools/board-sync/sessionState";
+import { statusOfThread } from "@t3tools/board-sync/sessionState";
 import {
-  applyEvent,
   askAgain,
   dueRenewals,
   dueReports,
@@ -26,6 +25,7 @@ import {
   noteRenewal,
   noteReport,
   saveSessions,
+  setStatus,
   takeNotices,
   watchedCards,
   type TrackedSession,
@@ -159,6 +159,8 @@ const make = Effect.gen(function* () {
   /** Tool items already read, so a later update of the same item is not a second claim. */
   const seenItems = new Set<string>();
   const wake = yield* Queue.unbounded<ThreadId>();
+  /** Threads deleted while they held a card: their last report says so. */
+  const ended = new Set<ThreadId>();
   /** A Keychain lookup starts a process, so a key is kept ten minutes, or until the board refuses it. */
   const connections = new Map<string, Connection>();
 
@@ -268,6 +270,14 @@ const make = Effect.gen(function* () {
     return false;
   });
 
+  // A thread already waiting for the sender is not queued again: a turn brings many events.
+  const queued = new Set<ThreadId>();
+  const lookAgain = (threadId: ThreadId) => {
+    if (!sessions.has(threadId) || queued.has(threadId)) return Effect.void;
+    queued.add(threadId);
+    return Queue.offer(wake, threadId).pipe(Effect.asVoid);
+  };
+
   // Steered into the running turn in fixed words. A thread that waits is not woken for it.
   const tell = Effect.fnUntraced(function* (threadId: ThreadId, session: TrackedSession) {
     const notices = takeNotices(session);
@@ -329,7 +339,7 @@ const make = Effect.gen(function* () {
       const mine = watchedCards(session, name);
       const looks = readLook(answer.data.body, mine) ?? [];
       const reportAgain = noteLooks(session, name, looks, now);
-      if (reportAgain || session.notices.length > 0) yield* Queue.offer(wake, threadId);
+      if (reportAgain || session.notices.length > 0) yield* lookAgain(threadId);
     }
     return { held: took >= HELD_AT_LEAST_MS, pauseSeconds: 0 };
   });
@@ -353,8 +363,19 @@ const make = Effect.gen(function* () {
 
   const flush: BoardSyncReporter["Service"]["flush"] = Effect.fn("BoardSyncReporter.flush")(
     function* (threadId) {
+      queued.delete(threadId);
       const session = sessions.get(threadId);
       if (!session) return;
+      const shell = ended.has(threadId)
+        ? null
+        : yield* projections.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => undefined));
+      if (shell === null) {
+        ended.delete(threadId);
+        setStatus(session, "ended", "");
+      } else if (shell !== undefined) {
+        const now = statusOfThread(shell);
+        setStatus(session, now.state, now.reason);
+      }
       let pause = 0;
       for (const report of dueReports(session, yield* Clock.currentTimeMillis)) {
         const held = [...session.cards.values()].find(
@@ -395,60 +416,29 @@ const make = Effect.gen(function* () {
           Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
         ),
       );
-      if (session.cards.size === 0 && session.notices.length === 0) sessions.delete(threadId);
+      const over = session.status.state === "ended";
+      if (over || (session.cards.size === 0 && session.notices.length === 0)) {
+        sessions.delete(threadId);
+      }
       yield* save;
       if (pause > 0) yield* Effect.sleep(`${Math.min(pause, 60)} seconds`);
     },
   );
 
-  const apply = (threadId: ThreadId, event: SessionEvent) =>
-    Effect.sync(() => {
-      const session = sessions.get(threadId);
-      return session !== undefined && applyEvent(session, event);
-    }).pipe(Effect.flatMap((changed) => (changed ? Queue.offer(wake, threadId) : Effect.void)));
-
-  // Runs for every domain event, token deltas included; all but a claim return without I/O.
+  // Runs for every domain event, token deltas included. An event only says that a thread which
+  // holds a card may have changed; the status itself is read from the thread's summary when the
+  // sender gets to it. Only a claim does I/O here.
   const handle: BoardSyncReporter["Service"]["handle"] = Effect.fnUntraced(function* (event) {
     switch (event.type) {
-      case "run.updated": {
-        const run = event.payload;
-        instances.set(event.threadId, run.providerInstanceId);
-        if (!sessions.has(event.threadId)) return;
-        if (run.completedAt !== null) {
-          if (!isNew(run.completedAt)) return;
-          if (run.status === "completed") {
-            yield* apply(event.threadId, { type: "turnEnded", backgroundTasks: 0 });
-          } else if (run.status === "failed") {
-            yield* apply(event.threadId, { type: "turnFailed", error: "" });
-          } else if (run.status === "interrupted" || run.status === "cancelled") {
-            yield* apply(event.threadId, { type: "interrupted" });
-          }
-        } else if (run.status === "running") {
-          yield* apply(event.threadId, { type: "promptSubmitted" });
-        }
-        return;
-      }
-      case "runtime-request.updated": {
-        if (!sessions.has(event.threadId)) return;
-        const request = event.payload;
-        if (request.status !== "pending") {
-          yield* apply(event.threadId, { type: "toolBatchFinished" });
-        } else if (request.kind === "user_input" || request.kind === "mcp-elicitation") {
-          yield* apply(event.threadId, { type: "questionAsked" });
-        } else {
-          yield* apply(event.threadId, { type: "permissionRequested", tool: "" });
-        }
-        return;
-      }
+      case "run.updated":
+        instances.set(event.threadId, event.payload.providerInstanceId);
+        return yield* lookAgain(event.threadId);
       case "turn-item.updated": {
         const item = event.payload;
+        // Text and reasoning arrive here many times a second and change no status.
         if (item.type !== "dynamic_tool" || item.toolName === null) return;
         if (item.completedAt === null || !isNew(item.completedAt)) return;
-        if (!item.toolName.startsWith("mcp__")) {
-          yield* apply(event.threadId, { type: "toolFinished", tool: item.toolName });
-          return;
-        }
-        if (seenItems.has(item.id)) return;
+        if (!item.toolName.startsWith("mcp__") || seenItems.has(item.id)) return;
         seenItems.add(item.id);
         const reading = readClaim(item.toolName, item.input, item.output);
         if (reading.kind === "claimed") {
@@ -465,9 +455,7 @@ const make = Effect.gen(function* () {
           if (!(yield* onTurnedOnBoard(settings, name, reading.claim))) {
             yield* Effect.logInfo(
               "board sync: a card was claimed on a board that is not turned on",
-              {
-                threadId: event.threadId,
-              },
+              { threadId: event.threadId },
             );
             return;
           }
@@ -475,25 +463,26 @@ const make = Effect.gen(function* () {
           const session = sessions.get(event.threadId) ?? newSession(now);
           sessions.set(event.threadId, session);
           holdCard(session, reading.claim, name, now);
-          yield* Queue.offer(wake, event.threadId);
-          return;
+          return yield* lookAgain(event.threadId);
         }
         const session = sessions.get(event.threadId);
         if (!session) return;
         session.ownAt = yield* Clock.currentTimeMillis;
-        if (mayHaveLetGo(item.toolName, item.input) !== undefined) {
-          askAgain(session);
-          yield* Queue.offer(wake, event.threadId);
-        }
-        yield* apply(event.threadId, { type: "toolFinished", tool: item.toolName });
-        return;
+        if (mayHaveLetGo(item.toolName, item.input) !== undefined) askAgain(session);
+        return yield* lookAgain(event.threadId);
       }
-      case "thread.archived":
-      case "thread.deleted":
-        yield* apply(event.threadId, { type: "ended" });
+      case "thread.deleted": {
+        const session = sessions.get(event.threadId);
+        if (session) ended.add(event.threadId);
+        return yield* lookAgain(event.threadId);
+      }
+      case "thread.created":
+      case "thread.visit-recorded":
+      case "message.updated":
+      case "plan.updated":
         return;
       default:
-        return;
+        return yield* lookAgain(event.threadId);
     }
   });
 
@@ -516,7 +505,9 @@ const make = Effect.gen(function* () {
         quiet(
           "board sync timer failed",
           Effect.repeat(
-            Effect.suspend(() => Queue.offerAll(wake, [...sessions.keys()])),
+            Effect.suspend(() =>
+              Effect.forEach([...sessions.keys()], lookAgain, { discard: true }),
+            ),
             Schedule.spaced(TICK),
           ),
         ),

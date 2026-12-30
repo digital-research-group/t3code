@@ -26,6 +26,8 @@ const threadId = ThreadId.make("thread:board-sync");
 /** Messages steered into the thread, and what the board answers to a heartbeat. */
 const told: Array<{ readonly text: string; readonly mode: string }> = [];
 let heartbeat: object = {};
+/** The thread's summary as the server holds it; null once the thread is gone. */
+let shell: object | null = { status: "running", pendingRuntimeRequest: null };
 
 interface Sent {
   readonly authorization: string | undefined;
@@ -90,6 +92,7 @@ const run = (
       Layer.provide(
         Layer.succeed(ProjectionStore.ProjectionStoreV2, {
           getThread: () => Effect.succeed({ projectId: "project:board-sync" }),
+          getThreadShell: () => Effect.sync(() => shell),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       ),
       Layer.provide(
@@ -140,16 +143,13 @@ const settings = (keyFile: string) => ({
   projects,
 });
 
+const runUpdated = event("run.updated", { providerInstanceId: "claudeAgent" });
+
 it.effect("reports a thread only once its agent claims a card, then each new status", () =>
   run(settings, 0o600, (sent, reporter, stateDir) =>
     Effect.gen(function* () {
-      const completedAt = DateTime.add(yield* DateTime.now, { seconds: 2 });
-      const ended = event("run.updated", {
-        providerInstanceId: "claudeAgent",
-        status: "completed",
-        completedAt,
-      });
-      yield* reporter.handle(ended);
+      shell = { status: "running", pendingRuntimeRequest: null };
+      yield* reporter.handle(runUpdated);
       yield* reporter.flush(threadId);
       assert.deepStrictEqual(sent, []);
 
@@ -165,14 +165,31 @@ it.effect("reports a thread only once its agent claims a card, then each new sta
       assert.strictEqual(sent[1]?.authorization, `Bearer ${HOOK_KEY}`);
       assert.deepInclude(sent[1]?.args, { card: "DRG-12", label: "main-s1", state: "working" });
 
-      yield* reporter.handle(ended);
+      // Two permissions are asked and one is answered: the thread still waits for the other.
+      shell = { status: "running", pendingRuntimeRequest: { kind: "command" } };
+      yield* reporter.handle(event("runtime-request.updated", { status: "resolved" }));
       yield* reporter.flush(threadId);
+      assert.deepInclude(sent[2]?.args, { state: "waiting", reason: "permission" });
+      yield* reporter.handle(runUpdated);
       yield* reporter.flush(threadId);
       assert.strictEqual(sent.length, 3);
-      assert.deepInclude(sent[2]?.args, { state: "waiting", reason: "turn" });
+
+      shell = { status: "completed", pendingRuntimeRequest: null };
+      yield* reporter.handle(runUpdated);
+      yield* reporter.flush(threadId);
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 4);
+      assert.deepInclude(sent[3]?.args, { state: "waiting", reason: "turn" });
       const fileSystem = yield* FileSystem.FileSystem;
       const kept = yield* Effect.orDie(fileSystem.readFileString(`${stateDir}/board-sync.json`));
       assert.include(kept, '"card":"DRG-12"');
+
+      shell = null;
+      yield* reporter.handle(event("thread.deleted", {}));
+      yield* reporter.flush(threadId);
+      assert.deepInclude(sent[4]?.args, { state: "ended" });
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 5);
     }),
   ),
 );
@@ -182,6 +199,7 @@ it.effect("tells a working agent, in fixed words, that a person asked for the ca
     Effect.gen(function* () {
       told.length = 0;
       heartbeat = { stop: ["DRG-12"] };
+      shell = { status: "running", pendingRuntimeRequest: null };
       yield* reporter.handle(yield* claimEvent);
       yield* reporter.flush(threadId);
       assert.deepStrictEqual(told, []);

@@ -7,18 +7,14 @@ import type {
   ReportSessionArgs,
   ReportSessionResult,
 } from "./protocol.ts";
-import {
-  initialStatus,
-  nextStatus,
-  type SessionEvent,
-  type SessionStatus,
-} from "./sessionState.ts";
+import { initialStatus, type SessionStatus } from "./sessionState.ts";
 
 // Seconds, as Claude Switch's script has them: a working session reports again every five
 // minutes and renews its claims every ten, and a refused card is tried again after ten.
 export const REPEAT_REPORT_MS = 300_000;
 export const RENEW_CLAIM_MS = 600_000;
 export const RETRY_REFUSED_MS = 600_000;
+export const STALE_RETRY_MS = 60_000;
 // A change on the board this soon after the agent's own call there is taken for its own.
 export const OWN_CHANGE_MS = 90_000;
 
@@ -44,7 +40,9 @@ export interface PendingNotice {
 
 export interface TrackedSession {
   status: SessionStatus;
-  readonly generation: number;
+  generation: number;
+  /** When the board last said it holds a newer report than this session's. */
+  staleAt: number;
   seq: number;
   readonly cards: Map<string, HeldCard>;
   /** When the agent last called the board's connector itself. */
@@ -65,19 +63,20 @@ export function newSession(now: number): TrackedSession {
     cards: new Map(),
     ownAt: now,
     notices: [],
+    staleAt: 0,
   };
 }
 
-const isAsking = (status: SessionStatus) =>
-  status.state === "waiting" && (status.reason === "permission" || status.reason === "question");
-
-/** Returns true when the status changed, so there is something new to report. */
-export function applyEvent(session: TrackedSession, event: SessionEvent): boolean {
-  const next = nextStatus(session.status, event);
-  const changed = next.state !== session.status.state || next.reason !== session.status.reason;
-  session.status = next;
-  if (changed) session.seq += 1;
-  return changed;
+/** Sets the status read from the thread's summary. Returns true when it is a new one. */
+export function setStatus(
+  session: TrackedSession,
+  state: SessionStatus["state"],
+  reason: SessionStatus["reason"],
+): boolean {
+  if (session.status.state === state && session.status.reason === reason) return false;
+  session.status = { ...session.status, state, reason };
+  session.seq += 1;
+  return true;
 }
 
 export function holdCard(
@@ -98,10 +97,8 @@ export function holdCard(
     askedBack: false,
   });
   session.ownAt = now;
-  // A wait for a permission or an answer, for another tool or a subagent, stands.
-  if (!isAsking(session.status)) {
-    session.status = { ...session.status, state: "working", reason: "" };
-  }
+  // Until the thread's summary is read, which the claim asks for at once.
+  if (session.status.state === "") session.status = { state: "working", reason: "" };
   session.seq += 1;
 }
 
@@ -160,6 +157,19 @@ export function noteReport(
           session.notices.push({ card: card.card, notice: "gone" });
         }
         return "gone";
+      }
+      // The board holds a newer report: another reporter, or a run of this thread before a
+      // restart. A status that was dropped is sent once more under a newer generation, and at
+      // most once a minute, so two reporters never fight over a card.
+      if (
+        answer.data.stale &&
+        sent.seq === session.seq &&
+        now - session.staleAt >= STALE_RETRY_MS
+      ) {
+        session.staleAt = now;
+        session.generation = Math.max(now, session.generation + 1);
+        session.seq += 1;
+        return "unsent";
       }
       if (sent.seq > card.sent) card.sent = sent.seq;
       card.sentAt = now;
@@ -305,6 +315,7 @@ export function loadSessions(text: string, now: number): Map<string, TrackedSess
       cards: new Map(),
       ownAt: now,
       notices: [],
+      staleAt: 0,
     };
     for (const card of entry.cards as ReadonlyArray<Record<string, unknown> | null>) {
       if (

@@ -11,9 +11,8 @@ import {
   teamStatusPath,
   turnedOnBoards,
 } from "./protocol.ts";
-import { initialStatus, nextStatus, type SessionEvent } from "./sessionState.ts";
+import { statusOfThread } from "./sessionState.ts";
 import {
-  applyEvent,
   dueRenewals,
   dueReports,
   holdCard,
@@ -27,6 +26,7 @@ import {
   REPEAT_REPORT_MS,
   RETRY_REFUSED_MS,
   saveSessions,
+  setStatus,
   takeNotices,
   watchedCards,
 } from "./tracker.ts";
@@ -35,11 +35,6 @@ import { cardNotice } from "./words.ts";
 
 const toolReply = (text: string, isError = false) =>
   JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }], isError } });
-
-const run = (...events: ReadonlyArray<SessionEvent>) => {
-  const status = events.reduce(nextStatus, initialStatus);
-  return `${status.state} ${status.reason}`.trim();
-};
 
 describe("board answers", () => {
   it("separates a refusal, a fault inside the board and a rate limit", () => {
@@ -122,39 +117,32 @@ describe("board answers", () => {
 });
 
 describe("session status", () => {
-  it("follows a turn from prompt to its end", () => {
-    expect(run({ type: "started" })).toBe("waiting turn");
-    expect(run({ type: "started" }, { type: "promptSubmitted" })).toBe("working");
-    expect(run({ type: "promptSubmitted" }, { type: "turnEnded", backgroundTasks: 0 })).toBe(
-      "waiting turn",
-    );
-    expect(run({ type: "promptSubmitted" }, { type: "turnEnded", backgroundTasks: 2 })).toBe(
-      "working background",
-    );
-    expect(run({ type: "promptSubmitted" }, { type: "turnFailed", error: "usage_limit" })).toBe(
-      "blocked usage_limit",
-    );
-    expect(run({ type: "promptSubmitted" }, { type: "ended" })).toBe("ended");
-  });
-
-  it("ends a wait for permission only when the asked tool of the asked agent finishes", () => {
-    const asked: ReadonlyArray<SessionEvent> = [
-      { type: "promptSubmitted" },
-      { type: "permissionRequested", tool: "Bash", agent: "sub1" },
-    ];
-    expect(run(...asked)).toBe("waiting permission");
-    expect(run(...asked, { type: "toolFinished", tool: "Read", agent: "sub1" })).toBe(
+  it("reads the status from the thread's summary", () => {
+    const now = (thread: Partial<Parameters<typeof statusOfThread>[0]>) => {
+      const status = statusOfThread({ status: "idle", pendingRuntimeRequest: null, ...thread });
+      return `${status.state} ${status.reason}`.trim();
+    };
+    const started = { latestRunStartedAt: "2026-12-30T00:00:00Z" };
+    expect(now({ status: "running" })).toBe("working");
+    expect(now({ status: "running", pendingRuntimeRequest: { kind: "command" } })).toBe(
       "waiting permission",
     );
-    expect(run(...asked, { type: "toolFinished", tool: "Bash" })).toBe("waiting permission");
-    expect(run(...asked, { type: "toolFinished", tool: "Bash", agent: "sub1" })).toBe("working");
-    expect(run(...asked, { type: "toolBatchFinished", agent: "sub1" })).toBe("working");
-  });
-
-  it("ignores a subagent's own turn events", () => {
+    expect(now({ status: "running", pendingRuntimeRequest: { kind: "user_input" } })).toBe(
+      "waiting question",
+    );
     expect(
-      run({ type: "promptSubmitted" }, { type: "turnEnded", backgroundTasks: 0, agent: "sub1" }),
+      now({ status: "running", pendingRuntimeRequest: { kind: "user_input", blocking: false } }),
     ).toBe("working");
+    expect(now({ status: "completed" })).toBe("waiting turn");
+    expect(now({ status: "completed", pendingBackgroundTasks: [{}] })).toBe("working background");
+    expect(now({ status: "completed", runningSubagentCount: 1 })).toBe("working background");
+    expect(now({ status: "interrupted", ...started })).toBe("waiting interrupted");
+    expect(now({ status: "cancelled" })).toBe("waiting turn");
+    expect(now({ status: "failed" })).toBe("blocked error");
+    expect(now({ status: "failed", lastErrorClass: "usage_limit" })).toBe("blocked usage_limit");
+    expect(now({ status: "failed", usageLimitResetAt: "2026-12-31T00:00:00Z" })).toBe(
+      "blocked usage_limit",
+    );
   });
 });
 
@@ -255,14 +243,14 @@ describe("what is due to the board", () => {
   const taken = { kind: "ok", data: { taken: true, stale: false } } as const;
   const held = (now = 1000) => {
     const session = newSession(now);
-    applyEvent(session, { type: "promptSubmitted" });
+    setStatus(session, "working", "");
     holdCard(session, claim, "pms", now);
     return session;
   };
 
   it("reports nothing before a card is held, then each new status once", () => {
     const idle = newSession(1000);
-    applyEvent(idle, { type: "promptSubmitted" });
+    setStatus(idle, "working", "");
     expect(dueReports(idle, 1000)).toEqual([]);
 
     const session = held();
@@ -271,7 +259,7 @@ describe("what is due to the board", () => {
     expect(noteReport(session, "pms", first!, taken, 1000)).toBe("kept");
     expect(dueReports(session, 2000)).toEqual([]);
 
-    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    setStatus(session, "waiting", "turn");
     expect(dueReports(session, 3000)[0]).toMatchObject({
       state: "waiting",
       reason: "turn",
@@ -285,7 +273,7 @@ describe("what is due to the board", () => {
     expect(dueReports(session, 1000 + REPEAT_REPORT_MS - 1)).toEqual([]);
     expect(dueReports(session, 1000 + REPEAT_REPORT_MS)[0]).toMatchObject({ seq: 3 });
 
-    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    setStatus(session, "waiting", "turn");
     noteReport(session, "pms", dueReports(session, 2000)[0]!, taken, 2000);
     expect(dueReports(session, 2000 + REPEAT_REPORT_MS * 3)).toEqual([]);
   });
@@ -303,11 +291,22 @@ describe("what is due to the board", () => {
   it("does not let an older report's answer hide a newer status", () => {
     const session = held();
     const [older] = dueReports(session, 1000);
-    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    setStatus(session, "waiting", "turn");
     noteReport(session, "pms", older!, taken, 1001);
     expect(dueReports(session, 1002)[0]).toMatchObject({ state: "waiting" });
     const stale = { kind: "ok", data: { taken: false, stale: true } } as const;
     expect(noteReport(session, "pms", older!, stale, 1003)).toBe("kept");
+  });
+
+  it("sends a dropped status once more under a newer generation, at most once a minute", () => {
+    const session = held(100_000);
+    const stale = { kind: "ok", data: { taken: false, stale: true } } as const;
+    const [first] = dueReports(session, 100_000);
+    expect(noteReport(session, "pms", first!, stale, 100_000)).toBe("unsent");
+    const [second] = dueReports(session, 100_001);
+    expect(second!.generation).toBeGreaterThan(first!.generation);
+    expect(noteReport(session, "pms", second!, stale, 100_002)).toBe("kept");
+    expect(dueReports(session, 100_003)).toEqual([]);
   });
 
   it("leaves a refused card alone for ten minutes, then tries it again", () => {
@@ -316,7 +315,7 @@ describe("what is due to the board", () => {
     expect(noteReport(session, "pms", report!, { kind: "stop", why: "refused (403)" }, 1000)).toBe(
       "refused",
     );
-    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    setStatus(session, "waiting", "turn");
     expect(dueReports(session, 2000)).toEqual([]);
     expect(dueReports(session, 1000 + RETRY_REFUSED_MS)).toHaveLength(1);
   });
@@ -361,7 +360,7 @@ describe("what is due to the board", () => {
   it("holds a notice until the agent works again, and reports once more for a card that is gone", () => {
     const session = held();
     noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
-    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    setStatus(session, "waiting", "turn");
     noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
     const later = 1000 + OWN_CHANGE_MS;
     expect(
@@ -376,7 +375,7 @@ describe("what is due to the board", () => {
     const gone = { kind: "ok", data: { taken: false, stale: false } } as const;
     expect(noteReport(session, "pms", again!, gone, later)).toBe("gone");
     expect(takeNotices(session)).toEqual([]);
-    applyEvent(session, { type: "promptSubmitted" });
+    setStatus(session, "working", "");
     expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "gone" }]);
   });
 
