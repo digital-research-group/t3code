@@ -1,0 +1,19 @@
+{
+  "name": "@t3tools/board-sync",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./protocol": "./src/protocol.ts",
+    "./sessionState": "./src/sessionState.ts",
+    "./claim": "./src/claim.ts",
+    "./watch": "./src/watch.ts",
+    "./words": "./src/words.ts"
+  },
+  "scripts": {
+    "test": "vp test run --config ../../vite.config.ts --dir ."
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
