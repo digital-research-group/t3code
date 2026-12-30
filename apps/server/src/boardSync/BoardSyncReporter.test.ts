@@ -55,7 +55,11 @@ const run = (
           tool: params.name,
           args: params.arguments,
         });
-        const reply = { result: { content: [{ type: "text", text: '{"ok":true}' }] } };
+        const data =
+          params.name === "team_status"
+            ? { cards: [{ key: "DRG-12", label: "main-s1" }] }
+            : { ok: true };
+        const reply = { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
         return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(reply)));
       }),
     );
@@ -102,9 +106,11 @@ const claimEvent = Effect.map(DateTime.now, (now) =>
   }),
 );
 
+const projects = { "org/game": { on: true, board: "board-1", remote: "org/game" } };
 const settings = (keyFile: string) => ({
   url: "https://pm.example.com/api/v1/platform-mcp",
   connections: { pms: { file: keyFile } },
+  projects,
 });
 
 it.effect("reports a thread only once its agent claims a card, then each new status", () =>
@@ -124,17 +130,33 @@ it.effect("reports a thread only once its agent claims a card, then each new sta
       yield* reporter.handle(claim);
       yield* reporter.handle(claim);
       yield* reporter.flush(threadId);
-      assert.strictEqual(sent.length, 1);
-      assert.strictEqual(sent[0]?.authorization, `Bearer ${HOOK_KEY}`);
-      assert.strictEqual(sent[0]?.tool, "report_session");
-      assert.deepInclude(sent[0]?.args, { card: "DRG-12", label: "main-s1", state: "working" });
+      assert.deepStrictEqual(
+        sent.map((call) => call.tool),
+        ["team_status", "report_session"],
+      );
+      assert.deepStrictEqual(sent[0]?.args, { remote: "board-1" });
+      assert.strictEqual(sent[1]?.authorization, `Bearer ${HOOK_KEY}`);
+      assert.deepInclude(sent[1]?.args, { card: "DRG-12", label: "main-s1", state: "working" });
 
       yield* reporter.handle(ended);
       yield* reporter.flush(threadId);
       yield* reporter.flush(threadId);
-      assert.strictEqual(sent.length, 2);
-      assert.deepInclude(sent[1]?.args, { state: "waiting", reason: "turn" });
+      assert.strictEqual(sent.length, 3);
+      assert.deepInclude(sent[2]?.args, { state: "waiting", reason: "turn" });
     }),
+  ),
+);
+
+it.effect("reports nothing for a card on a board no project is turned on for", () =>
+  run(
+    (keyFile) => ({ ...settings(keyFile), projects: { "org/game": { on: false, board: "b" } } }),
+    0o600,
+    (sent, reporter) =>
+      Effect.gen(function* () {
+        yield* reporter.handle(yield* claimEvent);
+        yield* reporter.flush(threadId);
+        assert.deepStrictEqual(sent, []);
+      }),
   ),
 );
 
@@ -153,6 +175,7 @@ it.effect("reads the hook key from the Keychain", () =>
     () => ({
       url: "https://pm.example.com/api/v1/platform-mcp",
       connections: { pms: { keychain: "pms-hook-key" } },
+      projects,
     }),
     0o600,
     (sent, reporter) =>

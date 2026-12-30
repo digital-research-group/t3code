@@ -1,11 +1,13 @@
 import { mayHaveLetGo, readClaim } from "@t3tools/board-sync/claim";
 import {
   isBoardUrl,
+  listsCard,
   readHeartbeat,
   readReportSession,
   readToolCall,
   reportSessionArgs,
   toolCallBody,
+  turnedOnBoards,
   type BoardAnswer,
 } from "@t3tools/board-sync/protocol";
 import type { SessionEvent } from "@t3tools/board-sync/sessionState";
@@ -210,6 +212,22 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // A card counts only on a board some project is turned on for. The claim names the board when
+  // it was made by repository; else the board is asked which of them holds the card.
+  const onTurnedOnBoard = Effect.fnUntraced(function* (
+    settings: Settings,
+    name: string,
+    claim: { readonly card: string; readonly label: string; readonly askedBoard: string },
+  ) {
+    const boards = turnedOnBoards(settings);
+    if (boards.has(claim.askedBoard)) return true;
+    for (const board of boards) {
+      const answer = yield* call(name, "team_status", { remote: board });
+      if (answer.kind === "ok" && listsCard(answer.data, claim.card, claim.label)) return true;
+    }
+    return false;
+  });
+
   const flush: BoardSyncReporter["Service"]["flush"] = Effect.fn("BoardSyncReporter.flush")(
     function* (threadId) {
       const session = sessions.get(threadId);
@@ -313,6 +331,15 @@ const make = Effect.gen(function* () {
             yield* Effect.logInfo("board sync: a card was claimed through no known connection", {
               threadId: event.threadId,
             });
+            return;
+          }
+          if (!(yield* onTurnedOnBoard(settings, name, reading.claim))) {
+            yield* Effect.logInfo(
+              "board sync: a card was claimed on a board that is not turned on",
+              {
+                threadId: event.threadId,
+              },
+            );
             return;
           }
           const now = yield* Clock.currentTimeMillis;

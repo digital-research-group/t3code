@@ -3,11 +3,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { mayHaveLetGo, readClaim } from "./claim.ts";
 import {
   isBoardUrl,
+  listsCard,
   readHeartbeat,
   readTeamStatus,
   readToolCall,
   sessionLabel,
   teamStatusPath,
+  turnedOnBoards,
 } from "./protocol.ts";
 import { initialStatus, nextStatus, type SessionEvent } from "./sessionState.ts";
 import {
@@ -87,6 +89,22 @@ describe("board answers", () => {
     expect(isBoardUrl("http://127.0.0.1:8080/x")).toBe(true);
     expect(isBoardUrl("http://pm.example.com/x")).toBe(false);
     expect(isBoardUrl("https://pm.example.com/x?y=1")).toBe(false);
+  });
+
+  it("counts only boards a project is turned on for", () => {
+    const boards = turnedOnBoards({
+      projects: {
+        "org/game": { on: true, board: "599D4C0B-1", remote: "Org/Game" },
+        "org/off": { on: false, board: "off-board" },
+      },
+      profiles: { work: { projects: { "org/app": { on: true, board: "app-board" } } } },
+    });
+    expect([...boards].sort()).toEqual(["599d4c0b-1", "app-board", "org/game"]);
+    expect(turnedOnBoards({}).size).toBe(0);
+    const answer = { cards: [{ key: "DRG-12", label: "main-s1" }] };
+    expect(listsCard(answer, "DRG-12", "main-s1")).toBe(true);
+    expect(listsCard(answer, "DRG-12", "other")).toBe(false);
+    expect(listsCard({}, "DRG-12", "main-s1")).toBe(false);
   });
 
   it("builds the session's own label from branch and tag", () => {

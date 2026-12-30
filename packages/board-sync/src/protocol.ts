@@ -176,3 +176,35 @@ export function sessionLabel(branch: string, tag: string): string {
   const base = branch.replace(/[^\w./#@-]+/g, "-");
   return `${(base || "session").slice(0, 29)}-${tag}`;
 }
+
+const BOARD = /^[\w./-]{1,150}$/;
+const REMOTE = /^[\w.-]+\/[\w.-]+$/;
+
+// Every board is off until a project is turned on for it in Claude Switch's settings, for all
+// profiles or for one. Returns each such board's id and its repository name, lower-cased.
+export function turnedOnBoards(settings: Record<string, unknown>): ReadonlySet<string> {
+  const boards = new Set<string>();
+  const add = (projects: unknown) => {
+    for (const value of Object.values(record(projects) ?? {})) {
+      const entry = record(value);
+      if (!entry?.on || typeof entry.board !== "string" || !BOARD.test(entry.board)) continue;
+      boards.add(entry.board.toLowerCase());
+      if (typeof entry.remote === "string" && REMOTE.test(entry.remote)) {
+        boards.add(entry.remote.toLowerCase());
+      }
+    }
+  };
+  add(settings.projects);
+  for (const profile of Object.values(record(settings.profiles) ?? {})) {
+    add(record(profile)?.projects);
+  }
+  return boards;
+}
+
+/** Whether a team_status answer lists this card as held under this label. */
+export function listsCard(data: Record<string, unknown>, card: string, label: string): boolean {
+  return (
+    Array.isArray(data.cards) &&
+    data.cards.some((item) => record(item)?.key === card && record(item)?.label === label)
+  );
+}
