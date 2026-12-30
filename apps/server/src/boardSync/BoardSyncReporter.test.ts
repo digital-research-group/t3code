@@ -1,0 +1,146 @@
+import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as BoardSyncReporter from "./BoardSyncReporter.ts";
+
+const HOOK_KEY = `pmhk_${"k".repeat(24)}`;
+const threadId = ThreadId.make("thread:board-sync");
+
+interface Sent {
+  readonly authorization: string | undefined;
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+}
+
+const run = (
+  settings: (keyFile: string) => unknown,
+  keyMode: number,
+  body: (
+    sent: Array<Sent>,
+    reporter: BoardSyncReporter.BoardSyncReporter["Service"],
+  ) => Effect.Effect<void>,
+) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped();
+    const keyFile = path.join(directory, "hook.key");
+    const settingsFile = path.join(directory, "team-report.json");
+    yield* fileSystem.writeFileString(keyFile, `${HOOK_KEY}\n`);
+    yield* fileSystem.chmod(keyFile, keyMode);
+    yield* fileSystem.writeFileString(settingsFile, JSON.stringify(settings(keyFile)));
+
+    const sent: Array<Sent> = [];
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const text =
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}";
+        const params = (JSON.parse(text) as { params: { name: string; arguments: Sent["args"] } })
+          .params;
+        sent.push({
+          authorization: request.headers.authorization,
+          tool: params.name,
+          args: params.arguments,
+        });
+        const reply = { result: { content: [{ type: "text", text: '{"ok":true}' }] } };
+        return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(reply)));
+      }),
+    );
+    const layer = BoardSyncReporter.layer.pipe(
+      Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      Layer.provide(
+        Layer.succeed(Orchestrator.OrchestratorV2, {
+          streamDomainEvents: Stream.empty,
+        } as unknown as Orchestrator.OrchestratorV2["Service"]),
+      ),
+      Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
+    );
+    yield* Effect.gen(function* () {
+      yield* body(sent, yield* BoardSyncReporter.BoardSyncReporter);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+const event = (type: string, payload: object) =>
+  ({ type, threadId, payload }) as unknown as OrchestrationV2DomainEvent;
+
+const claimEvent = Effect.map(DateTime.now, (now) =>
+  event("turn-item.updated", {
+    id: "item:claim",
+    type: "dynamic_tool",
+    toolName: "mcp__pms__claim_item",
+    input: { itemId: "i1", label: "main-s1" },
+    output: [{ type: "text", text: '{"ok":true,"key":"DRG-12"}' }],
+    completedAt: DateTime.add(now, { seconds: 1 }),
+  }),
+);
+
+const settings = (keyFile: string) => ({
+  url: "https://pm.example.com/api/v1/platform-mcp",
+  connections: { pms: { file: keyFile } },
+});
+
+it.effect("reports a thread only once its agent claims a card, then each new status", () =>
+  run(settings, 0o600, (sent, reporter) =>
+    Effect.gen(function* () {
+      const completedAt = DateTime.add(yield* DateTime.now, { seconds: 2 });
+      const ended = event("run.updated", {
+        providerInstanceId: "claudeAgent",
+        status: "completed",
+        completedAt,
+      });
+      yield* reporter.handle(ended);
+      yield* reporter.flush(threadId);
+      assert.deepStrictEqual(sent, []);
+
+      const claim = yield* claimEvent;
+      yield* reporter.handle(claim);
+      yield* reporter.handle(claim);
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 1);
+      assert.strictEqual(sent[0]?.authorization, `Bearer ${HOOK_KEY}`);
+      assert.strictEqual(sent[0]?.tool, "report_session");
+      assert.deepInclude(sent[0]?.args, { card: "DRG-12", label: "main-s1", state: "working" });
+
+      yield* reporter.handle(ended);
+      yield* reporter.flush(threadId);
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 2);
+      assert.deepInclude(sent[1]?.args, { state: "waiting", reason: "turn" });
+    }),
+  ),
+);
+
+it.effect("sends nothing with a key file that others can read", () =>
+  run(settings, 0o644, (sent, reporter) =>
+    Effect.gen(function* () {
+      yield* reporter.handle(yield* claimEvent);
+      yield* reporter.flush(threadId);
+      assert.deepStrictEqual(sent, []);
+    }),
+  ),
+);
+
+it("never guesses at a connection that belongs to a desktop profile", () => {
+  const connections = {
+    desktop: { profile: "/Users/x/Library/Application Support/Claude" },
+    pms: {},
+    t3: { instance: "claudeWork" },
+  };
+  const name = BoardSyncReporter.connectionName;
+  assert.strictEqual(name({ connections }, "pms", "claudeWork"), "t3");
+  assert.strictEqual(name({ connections }, "pms", "claudeAgent"), "pms");
+  assert.strictEqual(name({ connections }, "desktop", "claudeAgent"), undefined);
+  assert.strictEqual(name({ connections: { one: { any: true } } }, "other", undefined), "one");
+});

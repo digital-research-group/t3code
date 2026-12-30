@@ -1,0 +1,336 @@
+import { mayHaveLetGo, readClaim } from "@t3tools/board-sync/claim";
+import {
+  isBoardUrl,
+  readHeartbeat,
+  readReportSession,
+  readToolCall,
+  reportSessionArgs,
+  toolCallBody,
+  type BoardAnswer,
+} from "@t3tools/board-sync/protocol";
+import type { SessionEvent } from "@t3tools/board-sync/sessionState";
+import {
+  applyEvent,
+  askAgain,
+  dueRenewals,
+  dueReports,
+  holdCard,
+  newSession,
+  noteRenewal,
+  noteReport,
+  type TrackedSession,
+} from "@t3tools/board-sync/tracker";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { forkParked } from "../serverActivation.ts";
+
+const HOOK_KEY = /^pmhk_[\w-]{20,200}$/;
+const ENV_NAME = /^\w+$/;
+const CALL_TIMEOUT = "20 seconds";
+const TICK = "30 seconds";
+
+interface Connection {
+  readonly url: string;
+  readonly key: string;
+}
+
+type Settings = Record<string, unknown>;
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+/**
+ * The connection a thread reports through, from Claude Switch's settings: one bound to the
+ * thread's provider instance (`"instance"`), else the one named as the connector the card was
+ * claimed through, else one marked `"any"`. A connection bound to a desktop profile is never
+ * guessed at.
+ */
+export function connectionName(
+  settings: Settings,
+  connector: string,
+  instance: string | undefined,
+): string | undefined {
+  const all = record(settings.connections);
+  if (!all) return undefined;
+  const names = Object.keys(all)
+    .filter((name) => record(all[name]) !== undefined)
+    .sort();
+  const bound = names.find(
+    (name) => instance !== undefined && record(all[name])?.instance === instance,
+  );
+  if (bound !== undefined) return bound;
+  const free = (name: string) => {
+    const entry = record(all[name]);
+    return entry !== undefined && entry.profile === undefined && entry.instance === undefined;
+  };
+  if (names.includes(connector) && free(connector)) return connector;
+  return names.find((name) => free(name) && Boolean(record(all[name])?.any));
+}
+
+/** Sends each thread's status to the DRG board for the cards its agent claimed there. */
+export class BoardSyncReporter extends Context.Service<
+  BoardSyncReporter,
+  {
+    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly handle: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
+    readonly flush: (threadId: ThreadId) => Effect.Effect<void>;
+  }
+>()("t3/boardSync/BoardSyncReporter") {}
+
+const make = Effect.gen(function* () {
+  const engine = yield* Orchestrator.OrchestratorV2;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const http = yield* HttpClient.HttpClient;
+  const home = yield* HostProcess.HomeDirectory;
+  const environment = yield* HostProcess.Environment;
+  const since = yield* DateTime.now;
+  const isNew = (at: DateTime.Utc) => DateTime.isGreaterThanOrEqualTo(at, since);
+
+  const sessions = new Map<ThreadId, TrackedSession>();
+  const instances = new Map<ThreadId, ProviderInstanceId>();
+  /** Tool items already read, so a later update of the same item is not a second claim. */
+  const seenItems = new Set<string>();
+  const wake = yield* Queue.unbounded<ThreadId>();
+
+  const settingsFile =
+    environment.TEAM_REPORT_CONFIG ?? path.join(home, ".claude", "team-report.json");
+
+  const readSettings = fileSystem.readFileString(settingsFile).pipe(
+    Effect.map((text): Settings | undefined => {
+      try {
+        return record(JSON.parse(text));
+      } catch {
+        return undefined;
+      }
+    }),
+    Effect.orElseSucceed(() => undefined),
+  );
+
+  // Only a key file of this user that nobody else can read is used, as the hook script does.
+  const readKeyFile = Effect.fnUntraced(function* (file: string) {
+    const full = file.startsWith("~/") ? path.join(home, file.slice(2)) : file;
+    const info = yield* fileSystem.stat(full);
+    if (info.type !== "File" || (info.mode & 0o077) !== 0) return "";
+    return yield* fileSystem.readFileString(full);
+  });
+
+  const connection = Effect.fnUntraced(function* (name: string) {
+    const settings = yield* readSettings;
+    const entry = record(record(settings?.connections)?.[name]);
+    if (!settings || !entry) return undefined;
+    const url = typeof entry.url === "string" ? entry.url : settings.url;
+    if (typeof url !== "string" || !isBoardUrl(url)) return undefined;
+    const raw =
+      typeof entry.env === "string" && ENV_NAME.test(entry.env)
+        ? (environment[entry.env] ?? "")
+        : typeof entry.file === "string"
+          ? yield* readKeyFile(entry.file).pipe(Effect.orElseSucceed(() => ""))
+          : "";
+    const key = raw.trim();
+    return HOOK_KEY.test(key) ? ({ url, key } satisfies Connection) : undefined;
+  });
+
+  const call = Effect.fnUntraced(function* (
+    name: string,
+    tool: string,
+    args: unknown,
+  ): Effect.fn.Return<BoardAnswer<Record<string, unknown>>> {
+    const target = yield* connection(name);
+    if (!target) return { kind: "stop", why: "no hook key for this connection" };
+    const request = HttpClientRequest.post(target.url).pipe(
+      HttpClientRequest.bearerToken(target.key),
+      HttpClientRequest.setHeader("accept", "application/json, text/event-stream"),
+      HttpClientRequest.bodyText(toolCallBody(tool, args), "application/json"),
+    );
+    return yield* http.execute(request).pipe(
+      Effect.flatMap((response) =>
+        Effect.map(response.text, (body) => readToolCall(response.status, body)),
+      ),
+      Effect.timeout(CALL_TIMEOUT),
+      Effect.orElseSucceed((): BoardAnswer<Record<string, unknown>> => ({
+        kind: "retry",
+        why: "no connection",
+      })),
+    );
+  });
+
+  const flush: BoardSyncReporter["Service"]["flush"] = Effect.fn("BoardSyncReporter.flush")(
+    function* (threadId) {
+      const session = sessions.get(threadId);
+      if (!session) return;
+      let pause = 0;
+      for (const report of dueReports(session, yield* Clock.currentTimeMillis)) {
+        const held = [...session.cards.values()].find(
+          (card) => card.card === report.card && card.label === report.label,
+        );
+        if (!held) continue;
+        const answer = yield* call(held.connection, "report_session", reportSessionArgs(report));
+        if (answer.kind === "wait") pause = Math.max(pause, answer.seconds);
+        const outcome = noteReport(
+          session,
+          held.connection,
+          report,
+          answer.kind === "ok" ? { kind: "ok", data: readReportSession(answer.data) } : answer,
+          yield* Clock.currentTimeMillis,
+        );
+        if (outcome === "gone" || outcome === "refused") {
+          yield* Effect.logInfo("board sync: a card is no longer reported", {
+            threadId,
+            outcome,
+            why: answer.kind === "stop" ? answer.why : undefined,
+          });
+        }
+      }
+      for (const [name, cards] of dueRenewals(session, yield* Clock.currentTimeMillis)) {
+        const answer = yield* call(name, "heartbeat", { cards });
+        if (answer.kind === "wait") pause = Math.max(pause, answer.seconds);
+        if (answer.kind !== "ok") continue;
+        noteRenewal(
+          session,
+          name,
+          cards,
+          readHeartbeat(answer.data).lost,
+          yield* Clock.currentTimeMillis,
+        );
+      }
+      if (session.cards.size === 0) sessions.delete(threadId);
+      if (pause > 0) yield* Effect.sleep(`${Math.min(pause, 60)} seconds`);
+    },
+  );
+
+  const apply = (threadId: ThreadId, event: SessionEvent) =>
+    Effect.sync(() => {
+      const session = sessions.get(threadId);
+      return session !== undefined && applyEvent(session, event);
+    }).pipe(Effect.flatMap((changed) => (changed ? Queue.offer(wake, threadId) : Effect.void)));
+
+  // Runs for every domain event, token deltas included; all but a claim return without I/O.
+  const handle: BoardSyncReporter["Service"]["handle"] = Effect.fnUntraced(function* (event) {
+    switch (event.type) {
+      case "run.updated": {
+        const run = event.payload;
+        instances.set(event.threadId, run.providerInstanceId);
+        if (!sessions.has(event.threadId)) return;
+        if (run.completedAt !== null) {
+          if (!isNew(run.completedAt)) return;
+          if (run.status === "completed") {
+            yield* apply(event.threadId, { type: "turnEnded", backgroundTasks: 0 });
+          } else if (run.status === "failed") {
+            yield* apply(event.threadId, { type: "turnFailed", error: "" });
+          } else if (run.status === "interrupted" || run.status === "cancelled") {
+            yield* apply(event.threadId, { type: "interrupted" });
+          }
+        } else if (run.status === "running") {
+          yield* apply(event.threadId, { type: "promptSubmitted" });
+        }
+        return;
+      }
+      case "runtime-request.updated": {
+        if (!sessions.has(event.threadId)) return;
+        const request = event.payload;
+        if (request.status !== "pending") {
+          yield* apply(event.threadId, { type: "toolBatchFinished" });
+        } else if (request.kind === "user_input" || request.kind === "mcp-elicitation") {
+          yield* apply(event.threadId, { type: "questionAsked" });
+        } else {
+          yield* apply(event.threadId, { type: "permissionRequested", tool: "" });
+        }
+        return;
+      }
+      case "turn-item.updated": {
+        const item = event.payload;
+        if (item.type !== "dynamic_tool" || item.toolName === null) return;
+        if (item.completedAt === null || !isNew(item.completedAt)) return;
+        if (!item.toolName.startsWith("mcp__")) {
+          yield* apply(event.threadId, { type: "toolFinished", tool: item.toolName });
+          return;
+        }
+        if (seenItems.has(item.id)) return;
+        seenItems.add(item.id);
+        const reading = readClaim(item.toolName, item.input, item.output);
+        if (reading.kind === "claimed") {
+          const settings = yield* readSettings;
+          const name =
+            settings &&
+            connectionName(settings, reading.claim.connector, instances.get(event.threadId));
+          if (!name) {
+            yield* Effect.logInfo("board sync: a card was claimed through no known connection", {
+              threadId: event.threadId,
+            });
+            return;
+          }
+          const now = yield* Clock.currentTimeMillis;
+          const session = sessions.get(event.threadId) ?? newSession(now);
+          sessions.set(event.threadId, session);
+          holdCard(session, reading.claim, name, now);
+          yield* Queue.offer(wake, event.threadId);
+          return;
+        }
+        const session = sessions.get(event.threadId);
+        if (!session) return;
+        if (mayHaveLetGo(item.toolName, item.input) !== undefined) {
+          askAgain(session);
+          yield* Queue.offer(wake, event.threadId);
+        }
+        yield* apply(event.threadId, { type: "toolFinished", tool: item.toolName });
+        return;
+      }
+      case "thread.archived":
+      case "thread.deleted":
+        yield* apply(event.threadId, { type: "ended" });
+        return;
+      default:
+        return;
+    }
+  });
+
+  const start: BoardSyncReporter["Service"]["start"] = Effect.fn("BoardSyncReporter.start")(
+    function* () {
+      const quiet = <A, E, R>(what: string, effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(Effect.catchCause((cause) => Effect.logWarning(what, { cause })));
+      yield* forkParked(
+        quiet(
+          "board sync event stream failed",
+          Stream.runForEach(engine.streamDomainEvents, handle),
+        ),
+      );
+      // One sender for all threads, so the board's limit on reports a minute is one queue's.
+      yield* forkParked(
+        quiet("board sync sender failed", Effect.forever(Effect.flatMap(Queue.take(wake), flush))),
+      );
+      yield* forkParked(
+        quiet(
+          "board sync timer failed",
+          Effect.repeat(
+            Effect.suspend(() => Queue.offerAll(wake, [...sessions.keys()])),
+            Schedule.spaced(TICK),
+          ),
+        ),
+      );
+    },
+  );
+
+  return BoardSyncReporter.of({ start, handle, flush });
+});
+
+export const layer = Layer.effect(BoardSyncReporter, make);
