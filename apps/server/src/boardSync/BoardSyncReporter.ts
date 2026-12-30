@@ -31,7 +31,7 @@ import {
   type TrackedSession,
 } from "@t3tools/board-sync/tracker";
 import { readLook } from "@t3tools/board-sync/watch";
-import { cardNotice } from "@t3tools/board-sync/words";
+import { cardNotice, NOT_TURNED_ON } from "@t3tools/board-sync/words";
 import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -262,12 +262,15 @@ const make = Effect.gen(function* () {
     claim: { readonly card: string; readonly label: string; readonly askedBoard: string },
   ) {
     const boards = turnedOnBoards(settings);
-    if (boards.has(claim.askedBoard)) return true;
+    if (boards.has(claim.askedBoard)) return "yes";
+    let sure = true;
     for (const board of boards) {
       const answer = yield* call(name, "team_status", { remote: board });
-      if (answer.kind === "ok" && listsCard(answer.data, claim.card, claim.label)) return true;
+      if (answer.kind !== "ok") sure = false;
+      else if (listsCard(answer.data, claim.card, claim.label)) return "yes";
     }
-    return false;
+    // A board that could not be asked leaves the answer open, and nothing is said on a guess.
+    return sure ? "no" : "unknown";
   });
 
   // A thread already waiting for the sender is not queued again: a turn brings many events.
@@ -279,9 +282,7 @@ const make = Effect.gen(function* () {
   };
 
   // Steered into the running turn in fixed words. A thread that waits is not woken for it.
-  const tell = Effect.fnUntraced(function* (threadId: ThreadId, session: TrackedSession) {
-    const notices = takeNotices(session);
-    if (notices.length === 0) return;
+  const say = Effect.fnUntraced(function* (threadId: ThreadId, text: string) {
     const now = yield* Clock.currentTimeMillis;
     const thread = yield* projections.getThread(threadId);
     yield* threads.sendToThread({
@@ -289,13 +290,26 @@ const make = Effect.gen(function* () {
       commandId: CommandId.make(`board-sync:${threadId}:${now}`),
       threadId,
       messageId: MessageId.make(`message:board-sync:${threadId}:${now}`),
-      text: notices.map(({ card, notice }) => cardNotice(card, notice)).join(" "),
+      text,
       attachments: [],
       mode: "steer",
       createdBy: "system",
       creationSource: "server",
     });
   });
+  const tell = (threadId: ThreadId, session: TrackedSession) => {
+    const notices = takeNotices(session);
+    return notices.length === 0
+      ? Effect.void
+      : say(threadId, notices.map(({ card, notice }) => cardNotice(card, notice)).join(" "));
+  };
+  // A claim the board will not show is said once, since the Claude Switch hook is quiet here.
+  const sayUnreported = (threadId: ThreadId, text: string) =>
+    say(threadId, text).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
+      ),
+    );
 
   const etags = new Map<string, string>();
 
@@ -443,6 +457,8 @@ const make = Effect.gen(function* () {
         const reading = readClaim(item.toolName, item.input, item.output);
         if (reading.kind === "claimed") {
           const settings = yield* readSettings;
+          // No settings file: board sync was never set up on this machine, and nothing is said.
+          if (!settings) return;
           const name =
             settings &&
             connectionName(settings, reading.claim.connector, instances.get(event.threadId));
@@ -450,13 +466,18 @@ const make = Effect.gen(function* () {
             yield* Effect.logInfo("board sync: a card was claimed through no known connection", {
               threadId: event.threadId,
             });
-            return;
+            return yield* sayUnreported(
+              event.threadId,
+              cardNotice(reading.claim.card, "noConnection"),
+            );
           }
-          if (!(yield* onTurnedOnBoard(settings, name, reading.claim))) {
+          const turnedOn = yield* onTurnedOnBoard(settings, name, reading.claim);
+          if (turnedOn !== "yes") {
             yield* Effect.logInfo(
               "board sync: a card was claimed on a board that is not turned on",
               { threadId: event.threadId },
             );
+            if (turnedOn === "no") yield* sayUnreported(event.threadId, NOT_TURNED_ON);
             return;
           }
           const now = yield* Clock.currentTimeMillis;

@@ -82,6 +82,9 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
     // Undocumented. Without it Claude Code does not declare MCP Apps support to MCP servers, and
     // servers that check for it leave out their app-only tools.
     CLAUDE_CODE_MCP_APPS_HOST: "1",
+    // This server reports a thread's board status itself (boardSync), so Claude Switch's
+    // team-report hook, which runs in every Claude session on the machine, stays out of it.
+    TEAM_REPORT_BY: "t3code",
   };
   for (const name of CLAUDE_HOST_SESSION_VARIABLES) delete baseEnvironment[name];
   // The desktop runs the server as Node through Electron. Commands Claude runs inherit its env, so

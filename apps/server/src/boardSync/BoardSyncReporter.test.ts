@@ -215,15 +215,19 @@ it.effect("tells a working agent, in fixed words, that a person asked for the ca
   ),
 );
 
-it.effect("reports nothing for a card on a board no project is turned on for", () =>
+it.effect("reports nothing for a card on a board no project is turned on for, and says so", () =>
   run(
     (keyFile) => ({ ...settings(keyFile), projects: { "org/game": { on: false, board: "b" } } }),
     0o600,
     (sent, reporter) =>
       Effect.gen(function* () {
+        told.length = 0;
         yield* reporter.handle(yield* claimEvent);
         yield* reporter.flush(threadId);
         assert.deepStrictEqual(sent, []);
+        // The agent is told once, because the Claude Switch hook stays quiet in these threads.
+        assert.strictEqual(told.length, 1);
+        assert.include(told[0]?.text, "Board sync is not turned on");
       }),
   ),
 );

@@ -44,6 +44,10 @@ export function cardNotice(card: string, notice: CardNotice, ownLabel?: string):
   }
 }
 
+/** For a claim on a board that no project is turned on for. */
+export const NOT_TURNED_ON =
+  "Board sync is not turned on for the board this card is on, so the shared DRG board will not show what this session does on the card it just took. Say so to the person once, in one line, and carry on with what they asked.";
+
 export function sessionStartNotice(label: string, boards: ReadonlyArray<string>): string {
   const names = [...boards]
     .sort()
