@@ -306,10 +306,11 @@ export function saveSessions(sessions: ReadonlyMap<string, TrackedSession>): str
     [...sessions].map(([threadId, session]) => ({
       threadId,
       generation: session.generation,
-      cards: [...session.cards.values()].map(({ connection, card, label }) => ({
+      cards: [...session.cards.values()].map(({ connection, card, label, renewedAt }) => ({
         connection,
         card,
         label,
+        renewedAt,
       })),
     })),
   );
@@ -353,7 +354,8 @@ export function loadSessions(text: string, now: number): Map<string, TrackedSess
         label: card.label,
         sent: 0,
         sentAt: 0,
-        renewedAt: now,
+        // Kept, so a claim that runs out after a restart is still known to have run out.
+        renewedAt: typeof card.renewedAt === "number" ? Math.min(card.renewedAt, now) : now,
         offAt: undefined,
         saw: "",
         askedBack: false,

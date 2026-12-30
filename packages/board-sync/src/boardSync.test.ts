@@ -427,6 +427,7 @@ describe("what is due to the board", () => {
       generation: 5000,
       seq: 1,
     });
+    expect(again.cards.get("pms DRG-12")?.renewedAt).toBe(1000);
     // A second restart before anything was sent still counts under a newer generation.
     const twice = loadSessions(saveSessions(restored), 5000).get("thread:1")!;
     expect(twice.generation).toBe(5001);
