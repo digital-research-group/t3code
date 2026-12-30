@@ -10,6 +10,18 @@ import {
   teamStatusPath,
 } from "./protocol.ts";
 import { initialStatus, nextStatus, type SessionEvent } from "./sessionState.ts";
+import {
+  applyEvent,
+  dueRenewals,
+  dueReports,
+  holdCard,
+  newSession,
+  noteRenewal,
+  noteReport,
+  RENEW_CLAIM_MS,
+  REPEAT_REPORT_MS,
+  RETRY_REFUSED_MS,
+} from "./tracker.ts";
 import { readLook } from "./watch.ts";
 import { cardNotice } from "./words.ts";
 
@@ -211,5 +223,90 @@ describe("words for the agent", () => {
     );
     expect(cardNotice("DRG-12", "label", "main-s1")).toContain("exactly this label: main-s1.");
     expect(cardNotice("DRG-12", "label", "bad label")).not.toContain("bad label");
+  });
+});
+
+describe("what is due to the board", () => {
+  const claim = { connector: "pms", card: "DRG-12", label: "main-s1", askedBoard: "" };
+  const taken = { kind: "ok", data: { taken: true, stale: false } } as const;
+  const held = (now = 1000) => {
+    const session = newSession(now);
+    applyEvent(session, { type: "promptSubmitted" });
+    holdCard(session, claim, "pms", now);
+    return session;
+  };
+
+  it("reports nothing before a card is held, then each new status once", () => {
+    const idle = newSession(1000);
+    applyEvent(idle, { type: "promptSubmitted" });
+    expect(dueReports(idle, 1000)).toEqual([]);
+
+    const session = held();
+    const [first] = dueReports(session, 1000);
+    expect(first).toMatchObject({ card: "DRG-12", label: "main-s1", state: "working", seq: 2 });
+    expect(noteReport(session, "pms", first!, taken, 1000)).toBe("kept");
+    expect(dueReports(session, 2000)).toEqual([]);
+
+    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    expect(dueReports(session, 3000)[0]).toMatchObject({
+      state: "waiting",
+      reason: "turn",
+      seq: 3,
+    });
+  });
+
+  it("repeats a working status after five minutes, and not a waiting one", () => {
+    const session = held();
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    expect(dueReports(session, 1000 + REPEAT_REPORT_MS - 1)).toEqual([]);
+    expect(dueReports(session, 1000 + REPEAT_REPORT_MS)[0]).toMatchObject({ seq: 3 });
+
+    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    noteReport(session, "pms", dueReports(session, 2000)[0]!, taken, 2000);
+    expect(dueReports(session, 2000 + REPEAT_REPORT_MS * 3)).toEqual([]);
+  });
+
+  it("keeps a report the board did not answer, and drops a card it no longer holds", () => {
+    const session = held();
+    const [report] = dueReports(session, 1000);
+    expect(noteReport(session, "pms", report!, { kind: "retry", why: "x" }, 1000)).toBe("unsent");
+    expect(dueReports(session, 1001)).toHaveLength(1);
+    const gone = { kind: "ok", data: { taken: false, stale: false } } as const;
+    expect(noteReport(session, "pms", report!, gone, 1002)).toBe("gone");
+    expect(session.cards.size).toBe(0);
+  });
+
+  it("does not let an older report's answer hide a newer status", () => {
+    const session = held();
+    const [older] = dueReports(session, 1000);
+    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    noteReport(session, "pms", older!, taken, 1001);
+    expect(dueReports(session, 1002)[0]).toMatchObject({ state: "waiting" });
+    const stale = { kind: "ok", data: { taken: false, stale: true } } as const;
+    expect(noteReport(session, "pms", older!, stale, 1003)).toBe("kept");
+  });
+
+  it("leaves a refused card alone for ten minutes, then tries it again", () => {
+    const session = held();
+    const [report] = dueReports(session, 1000);
+    expect(noteReport(session, "pms", report!, { kind: "stop", why: "refused (403)" }, 1000)).toBe(
+      "refused",
+    );
+    applyEvent(session, { type: "turnEnded", backgroundTasks: 0 });
+    expect(dueReports(session, 2000)).toEqual([]);
+    expect(dueReports(session, 1000 + RETRY_REFUSED_MS)).toHaveLength(1);
+  });
+
+  it("renews a claim every ten minutes while working, and drops one taken over", () => {
+    const session = held();
+    expect(dueRenewals(session, 1000 + RENEW_CLAIM_MS).size).toBe(0);
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    expect([...dueRenewals(session, 1000 + RENEW_CLAIM_MS)]).toEqual([["pms", ["DRG-12"]]]);
+    expect(noteRenewal(session, "pms", ["DRG-12"], new Map(), 700_000)).toEqual([]);
+    expect(dueRenewals(session, 700_001).size).toBe(0);
+    expect(
+      noteRenewal(session, "pms", ["DRG-12"], new Map([["DRG-12", "taken over"]]), 800_000),
+    ).toEqual(["DRG-12"]);
+    expect(session.cards.size).toBe(0);
   });
 });

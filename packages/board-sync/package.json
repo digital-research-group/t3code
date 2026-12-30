@@ -6,6 +6,7 @@
     "./protocol": "./src/protocol.ts",
     "./sessionState": "./src/sessionState.ts",
     "./claim": "./src/claim.ts",
+    "./tracker": "./src/tracker.ts",
     "./watch": "./src/watch.ts",
     "./words": "./src/words.ts"
   },
