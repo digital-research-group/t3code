@@ -182,6 +182,23 @@ export function noteReport(
   }
 }
 
+/** Whether a look at the thread is due by the clock alone, with no event to ask for it. */
+export function hasDue(session: TrackedSession, now: number): boolean {
+  const working = session.status.state === "working";
+  if (session.cards.size === 0 || (working && session.notices.length > 0)) return true;
+  for (const card of session.cards.values()) {
+    if (card.offAt !== undefined) {
+      if (now - card.offAt >= RETRY_REFUSED_MS) return true;
+    } else if (
+      card.sent < session.seq ||
+      (working && (now - card.sentAt >= REPEAT_REPORT_MS || now - card.renewedAt >= RENEW_CLAIM_MS))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The cards of each connection whose claim is due for renewal, while the session works. */
 export function dueRenewals(
   session: TrackedSession,

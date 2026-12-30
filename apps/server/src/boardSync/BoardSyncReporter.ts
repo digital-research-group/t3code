@@ -16,8 +16,10 @@ import {
 import { statusOfThread } from "@t3tools/board-sync/sessionState";
 import {
   askAgain,
+  cardId,
   dueRenewals,
   dueReports,
+  hasDue,
   holdCard,
   loadSessions,
   newSession,
@@ -44,7 +46,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -56,13 +57,12 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { forkParked } from "../serverActivation.ts";
+import { forkParked, withoutParentSpan } from "../serverActivation.ts";
 
 const HOOK_KEY = /^pmhk_[\w-]{20,200}$/;
 const ENV_NAME = /^\w+$/;
 const KEYCHAIN_ITEM = /^[\w.@ -]{1,100}$/;
 const SECURITY = "/usr/bin/security";
-const KEY_KEPT_MS = 600_000;
 const CALL_TIMEOUT = "20 seconds";
 const TICK = "30 seconds";
 // The board holds a look open this long and answers at once when a card changes. One that does
@@ -71,6 +71,27 @@ const HOLD_SECONDS = 20;
 const LOOK_TIMEOUT = "28 seconds";
 const LOOK_PAUSE = "10 seconds";
 const HELD_AT_LEAST_MS = 2000;
+const LOOKS_OFF_MS = 600_000;
+/** Answers with news that may follow each other at once, before a board is taken not to hold. */
+const FAST_LOOKS = 5;
+/** A busy turn brings many events a second; a thread's summary is read this often at most. */
+const THREAD_GAP_MS = 500;
+const FIRST_RETRY_MS = 5000;
+const LONGEST_RETRY_MS = 300_000;
+const KEY_RETRY_MS = 60_000;
+
+/** What one connection to the board is busy with. Each has its own sender and its own watcher. */
+interface Line {
+  readonly pending: Set<ThreadId>;
+  sending: boolean;
+  watching: boolean;
+  /** Nothing is sent before this time: the board asked to wait, or did not answer. */
+  until: number;
+  failures: number;
+  looksOffUntil: number;
+  fastLooks: number;
+  look: { readonly path: string; readonly etag: string } | undefined;
+}
 
 interface Connection {
   readonly url: string;
@@ -158,11 +179,53 @@ const make = Effect.gen(function* () {
   const instances = new Map<ThreadId, ProviderInstanceId>();
   /** Tool items already read, so a later update of the same item is not a second claim. */
   const seenItems = new Set<string>();
-  const wake = yield* Queue.unbounded<ThreadId>();
   /** Threads deleted while they held a card: their last report says so. */
   const ended = new Set<ThreadId>();
-  /** A Keychain lookup starts a process, so a key is kept ten minutes, or until the board refuses it. */
+  /** A Keychain lookup starts a process, so a key is kept until the board refuses it. */
   const connections = new Map<string, Connection>();
+  const noKeyAt = new Map<string, number>();
+  const lines = new Map<string, Line>();
+  const line = (name: string) => {
+    let known = lines.get(name);
+    if (!known) {
+      known = {
+        pending: new Set(),
+        sending: false,
+        watching: false,
+        until: 0,
+        failures: 0,
+        looksOffUntil: 0,
+        fastLooks: 0,
+        look: undefined,
+      };
+      lines.set(name, known);
+    }
+    return known;
+  };
+  // A board that fails is asked again after 5 s, then 10, 20 and so on up to five minutes.
+  const noteAnswer = (
+    name: string,
+    answer: { readonly kind: string; readonly seconds?: number },
+    now: number,
+  ) => {
+    const known = line(name);
+    if (answer.kind === "wait") {
+      known.until = now + Math.min(answer.seconds ?? 60, 300) * 1000;
+    } else if (answer.kind === "retry") {
+      known.until = now + Math.min(FIRST_RETRY_MS * 2 ** known.failures, LONGEST_RETRY_MS);
+      known.failures += 1;
+    } else {
+      known.failures = 0;
+      known.until = 0;
+      // A refused key may have been replaced: it is read again, but not right after a read.
+      const kept = connections.get(name);
+      if (answer.kind === "stop" && kept && now - kept.readAt >= KEY_RETRY_MS) {
+        connections.delete(name);
+      }
+    }
+  };
+  /** Forks into the service's scope once it has started; before that nothing runs by itself. */
+  let launch: ((effect: Effect.Effect<void>) => Effect.Effect<void>) | undefined;
 
   const settingsFile =
     environment.TEAM_REPORT_CONFIG ?? path.join(home, ".claude", "team-report.json");
@@ -206,8 +269,10 @@ const make = Effect.gen(function* () {
   const connection = Effect.fnUntraced(function* (name: string) {
     const now = yield* Clock.currentTimeMillis;
     const kept = connections.get(name);
-    if (kept && now - kept.readAt < KEY_KEPT_MS) return kept;
-    connections.delete(name);
+    if (kept) return kept;
+    // A key that could not be read is not looked up again for a minute: the Keychain is a process.
+    if (now - (noKeyAt.get(name) ?? -KEY_RETRY_MS) < KEY_RETRY_MS) return undefined;
+    noKeyAt.set(name, now);
     const settings = yield* readSettings;
     const entry = record(record(settings?.connections)?.[name]);
     if (!settings || !entry) return undefined;
@@ -227,6 +292,7 @@ const make = Effect.gen(function* () {
     if (!HOOK_KEY.test(key)) return undefined;
     const read = { url, key, readAt: now } satisfies Connection;
     connections.set(name, read);
+    noKeyAt.delete(name);
     return read;
   });
 
@@ -235,6 +301,9 @@ const make = Effect.gen(function* () {
     tool: string,
     args: unknown,
   ): Effect.fn.Return<BoardAnswer<Record<string, unknown>>> {
+    if ((yield* Clock.currentTimeMillis) < line(name).until) {
+      return { kind: "retry", why: "the board is given time" };
+    }
     const target = yield* connection(name);
     if (!target) return { kind: "stop", why: "no hook key for this connection" };
     const request = HttpClientRequest.post(target.url).pipe(
@@ -242,7 +311,7 @@ const make = Effect.gen(function* () {
       HttpClientRequest.setHeader("accept", "application/json, text/event-stream"),
       HttpClientRequest.bodyText(toolCallBody(tool, args), "application/json"),
     );
-    return yield* http.execute(request).pipe(
+    const answer = yield* http.execute(request).pipe(
       Effect.flatMap((response) =>
         Effect.map(response.text, (body) => readToolCall(response.status, body)),
       ),
@@ -252,6 +321,8 @@ const make = Effect.gen(function* () {
         why: "no connection",
       })),
     );
+    noteAnswer(name, answer, yield* Clock.currentTimeMillis);
+    return answer;
   });
 
   // A card counts only on a board some project is turned on for. The claim names the board when
@@ -272,14 +343,6 @@ const make = Effect.gen(function* () {
     // A board that could not be asked leaves the answer open, and nothing is said on a guess.
     return sure ? "no" : "unknown";
   });
-
-  // A thread already waiting for the sender is not queued again: a turn brings many events.
-  const queued = new Set<ThreadId>();
-  const lookAgain = (threadId: ThreadId) => {
-    if (!sessions.has(threadId) || queued.has(threadId)) return Effect.void;
-    queued.add(threadId);
-    return Queue.offer(wake, threadId).pipe(Effect.asVoid);
-  };
 
   // Steered into the running turn in fixed words. A thread that waits is not woken for it.
   const say = Effect.fnUntraced(function* (threadId: ThreadId, text: string) {
@@ -311,18 +374,22 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const etags = new Map<string, string>();
-
-  /** One look at the board for every card held through a connection. Returns how long it took. */
+  /** One look at the board for every card of working threads held through a connection. */
   const look = Effect.fnUntraced(function* (name: string) {
+    const known = line(name);
     const startedAt = yield* Clock.currentTimeMillis;
-    const watched = [...sessions].flatMap(([threadId, session]) =>
-      watchedCards(session, name).map((card) => ({ threadId, session, card })),
-    );
-    const target = watched.length > 0 ? yield* connection(name) : undefined;
-    if (!target) return { held: false, pauseSeconds: 0 };
-    const path = teamStatusPath([...new Set(watched.map(({ card }) => card.label))], HOLD_SECONDS);
-    const etag = etags.get(`${name} ${path}`) ?? "";
+    const labels = new Set<string>();
+    for (const session of sessions.values()) {
+      for (const card of watchedCards(session, name)) labels.add(card.label);
+    }
+    if (labels.size === 0) return "none" as const;
+    const target = yield* connection(name);
+    if (!target) {
+      known.looksOffUntil = startedAt + LOOKS_OFF_MS;
+      return "off" as const;
+    }
+    const path = teamStatusPath([...labels], HOLD_SECONDS);
+    const etag = known.look?.path === path ? known.look.etag : "";
     const request = HttpClientRequest.get(`${target.url}${path}`).pipe(
       HttpClientRequest.bearerToken(target.key),
       isEtag(etag) ? HttpClientRequest.setHeader("if-none-match", etag) : (self) => self,
@@ -342,100 +409,184 @@ const make = Effect.gen(function* () {
       Effect.timeout(LOOK_TIMEOUT),
       Effect.orElseSucceed(() => ({ kind: "retry", why: "no connection" }) as const),
     );
-    const took = (yield* Clock.currentTimeMillis) - startedAt;
-    if (answer.kind === "wait") return { held: false, pauseSeconds: Math.min(answer.seconds, 60) };
-    if (answer.kind === "stop") connections.delete(name);
-    if (answer.kind !== "ok")
-      return { held: answer.kind === "same" && took >= HELD_AT_LEAST_MS, pauseSeconds: 0 };
-    etags.set(`${name} ${path}`, answer.data.etag);
     const now = yield* Clock.currentTimeMillis;
+    const held = now - startedAt >= HELD_AT_LEAST_MS;
+    if (answer.kind === "same") return held ? ("held" as const) : ("fast" as const);
+    noteAnswer(name, answer, now);
+    if (answer.kind === "stop") known.looksOffUntil = now + LOOKS_OFF_MS;
+    if (answer.kind !== "ok") return "off" as const;
+    known.look = { path, etag: answer.data.etag };
     for (const [threadId, session] of sessions) {
-      const mine = watchedCards(session, name);
-      const looks = readLook(answer.data.body, mine) ?? [];
+      const looks = readLook(answer.data.body, watchedCards(session, name)) ?? [];
       const reportAgain = noteLooks(session, name, looks, now);
       if (reportAgain || session.notices.length > 0) yield* lookAgain(threadId);
     }
-    return { held: took >= HELD_AT_LEAST_MS, pauseSeconds: 0 };
+    return held ? ("held" as const) : ("news" as const);
   });
 
-  const watch = Effect.gen(function* () {
-    const names = new Set(
-      [...sessions.values()].flatMap((session) =>
-        [...session.cards.values()].map((card) => card.connection),
+  // One watcher a connection, alive only while a working thread holds a card through it, so news
+  // on one board never waits for a look that another board holds open.
+  const watchLine = (name: string): Effect.Effect<void> => {
+    const known = line(name);
+    return Effect.gen(function* () {
+      while (true) {
+        const wait = Math.max(known.until, known.looksOffUntil) - (yield* Clock.currentTimeMillis);
+        if (wait > 0) {
+          const watched = [...sessions.values()].some(
+            (session) => watchedCards(session, name).length > 0,
+          );
+          if (!watched) return;
+          yield* Effect.sleep(Math.min(wait, 30_000));
+          continue;
+        }
+        const result = yield* look(name);
+        if (result === "none") return;
+        if (result === "held") known.fastLooks = 0;
+        // News is followed by the next look at once. A board that answers at once every time
+        // does not hold looks, and is asked every ten seconds.
+        else if (result !== "news" || ++known.fastLooks > FAST_LOOKS) {
+          yield* Effect.sleep(LOOK_PAUSE);
+        }
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => void (known.watching = false))));
+  };
+
+  /** A thread's reports and renewals for the cards it holds through one connection. */
+  const flushLine = Effect.fnUntraced(function* (threadId: ThreadId, name: string) {
+    const session = sessions.get(threadId);
+    if (!session) return;
+    const shell = ended.has(threadId)
+      ? null
+      : yield* projections.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => undefined));
+    if (shell === null) {
+      setStatus(session, "ended", "");
+    } else if (shell !== undefined) {
+      const now = statusOfThread(shell);
+      setStatus(session, now.state, now.reason);
+    }
+    for (const report of dueReports(session, yield* Clock.currentTimeMillis)) {
+      const held = session.cards.get(cardId(name, report.card));
+      if (!held || held.label !== report.label) continue;
+      const answer = yield* call(name, "report_session", reportSessionArgs(report));
+      const outcome = noteReport(
+        session,
+        name,
+        report,
+        answer.kind === "ok" ? { kind: "ok", data: readReportSession(answer.data) } : answer,
+        yield* Clock.currentTimeMillis,
+      );
+      if (outcome === "gone" || outcome === "refused") {
+        yield* Effect.logInfo("board sync: a card is no longer reported", {
+          threadId,
+          outcome,
+          why: answer.kind === "stop" ? answer.why : undefined,
+        });
+      }
+    }
+    // One renewal carries the due cards of every thread on this connection.
+    const renewAt = yield* Clock.currentTimeMillis;
+    const renewals = [...sessions.values()].flatMap((other) => {
+      const cards = dueRenewals(other, renewAt).get(name);
+      return cards ? [{ session: other, cards }] : [];
+    });
+    if (renewals.length > 0) {
+      const cards = [...new Set(renewals.flatMap((renewal) => renewal.cards))];
+      const answer = yield* call(name, "heartbeat", { cards });
+      if (answer.kind === "ok") {
+        const result = readHeartbeat(answer.data);
+        const now = yield* Clock.currentTimeMillis;
+        for (const renewal of renewals) {
+          noteRenewal(renewal.session, name, renewal.cards, result, now);
+          if (renewal.session !== session && renewal.session.notices.length > 0) {
+            for (const [otherId, other] of sessions) {
+              if (other === renewal.session) yield* lookAgain(otherId);
+            }
+          }
+        }
+      }
+    }
+    yield* tell(threadId, session).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
       ),
     );
-    let held = names.size > 0;
-    let pauseSeconds = 0;
-    for (const name of names) {
-      const result = yield* look(name);
-      held = held && result.held;
-      pauseSeconds = Math.max(pauseSeconds, result.pauseSeconds);
+    // A deleted thread is let go once every card has been told that it ended, or refuses to be.
+    const owed = [...session.cards.values()].some(
+      (card) => card.offAt === undefined && card.sent < session.seq,
+    );
+    const over = session.status.state === "ended" && !owed;
+    if (over || (session.cards.size === 0 && session.notices.length === 0)) {
+      sessions.delete(threadId);
+      ended.delete(threadId);
+      flushedAt.delete(threadId);
     }
-    if (pauseSeconds > 0) yield* Effect.sleep(`${pauseSeconds} seconds`);
-    else if (!held) yield* Effect.sleep(LOOK_PAUSE);
+    const known = line(name);
+    if (!known.watching && launch && watchedCards(session, name).length > 0) {
+      known.watching = true;
+      yield* launch(watchLine(name));
+    }
+    yield* save;
   });
+
+  const flushedAt = new Map<ThreadId, number>();
+  // One sender a connection, so a board that does not answer holds back only its own cards, and
+  // the board's limit on calls a minute is one queue's.
+  const drain = (name: string): Effect.Effect<void> => {
+    const known = line(name);
+    return Effect.gen(function* () {
+      while (known.pending.size > 0) {
+        const now = yield* Clock.currentTimeMillis;
+        if (known.until > now) {
+          yield* Effect.sleep(known.until - now);
+          continue;
+        }
+        const [threadId] = known.pending;
+        if (threadId === undefined) return;
+        const gap = THREAD_GAP_MS - (now - (flushedAt.get(threadId) ?? -THREAD_GAP_MS));
+        if (gap > 0) yield* Effect.sleep(gap);
+        known.pending.delete(threadId);
+        flushedAt.set(threadId, yield* Clock.currentTimeMillis);
+        yield* flushLine(threadId, name);
+        // What the board was given time for is sent when that time is over.
+        const session = sessions.get(threadId);
+        if (known.until > (yield* Clock.currentTimeMillis) && session && hasDue(session, now)) {
+          known.pending.add(threadId);
+        }
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => void (known.sending = false))));
+  };
+
+  const linesOf = (session: TrackedSession) => {
+    const names = new Set<string>();
+    for (const card of session.cards.values()) names.add(card.connection);
+    if (names.size === 0) names.add("");
+    return names;
+  };
+
+  // A thread already waiting for a sender is not queued again: a turn brings many events.
+  function lookAgain(threadId: ThreadId): Effect.Effect<void> {
+    const session = sessions.get(threadId);
+    if (!session) return Effect.void;
+    let start: Effect.Effect<void> = Effect.void;
+    for (const name of linesOf(session)) {
+      const known = line(name);
+      known.pending.add(threadId);
+      if (!known.sending && launch) {
+        known.sending = true;
+        start = Effect.andThen(start, launch(drain(name)));
+      }
+    }
+    return start;
+  }
 
   const flush: BoardSyncReporter["Service"]["flush"] = Effect.fn("BoardSyncReporter.flush")(
     function* (threadId) {
-      queued.delete(threadId);
       const session = sessions.get(threadId);
       if (!session) return;
-      const shell = ended.has(threadId)
-        ? null
-        : yield* projections.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => undefined));
-      if (shell === null) {
-        ended.delete(threadId);
-        setStatus(session, "ended", "");
-      } else if (shell !== undefined) {
-        const now = statusOfThread(shell);
-        setStatus(session, now.state, now.reason);
+      for (const name of linesOf(session)) {
+        line(name).pending.delete(threadId);
+        yield* flushLine(threadId, name);
       }
-      let pause = 0;
-      for (const report of dueReports(session, yield* Clock.currentTimeMillis)) {
-        const held = [...session.cards.values()].find(
-          (card) => card.card === report.card && card.label === report.label,
-        );
-        if (!held) continue;
-        const answer = yield* call(held.connection, "report_session", reportSessionArgs(report));
-        if (answer.kind === "wait") pause = Math.max(pause, answer.seconds);
-        const outcome = noteReport(
-          session,
-          held.connection,
-          report,
-          answer.kind === "ok" ? { kind: "ok", data: readReportSession(answer.data) } : answer,
-          yield* Clock.currentTimeMillis,
-        );
-        if (outcome === "gone" || outcome === "refused") {
-          yield* Effect.logInfo("board sync: a card is no longer reported", {
-            threadId,
-            outcome,
-            why: answer.kind === "stop" ? answer.why : undefined,
-          });
-        }
-      }
-      for (const [name, cards] of dueRenewals(session, yield* Clock.currentTimeMillis)) {
-        const answer = yield* call(name, "heartbeat", { cards });
-        if (answer.kind === "wait") pause = Math.max(pause, answer.seconds);
-        if (answer.kind !== "ok") continue;
-        noteRenewal(
-          session,
-          name,
-          cards,
-          readHeartbeat(answer.data),
-          yield* Clock.currentTimeMillis,
-        );
-      }
-      yield* tell(threadId, session).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("board sync: the agent could not be told", { threadId, cause }),
-        ),
-      );
-      const over = session.status.state === "ended";
-      if (over || (session.cards.size === 0 && session.notices.length === 0)) {
-        sessions.delete(threadId);
-      }
-      yield* save;
-      if (pause > 0) yield* Effect.sleep(`${Math.min(pause, 60)} seconds`);
     },
   );
 
@@ -517,18 +668,22 @@ const make = Effect.gen(function* () {
           Stream.runForEach(engine.streamDomainEvents, handle),
         ),
       );
-      // One sender for all threads, so the board's limit on reports a minute is one queue's.
-      yield* forkParked(
-        quiet("board sync sender failed", Effect.forever(Effect.flatMap(Queue.take(wake), flush))),
-      );
-      yield* forkParked(quiet("board sync watch failed", Effect.forever(watch)));
+      const scope = yield* Effect.scope;
+      launch = (effect) =>
+        Effect.asVoid(
+          Effect.forkIn(withoutParentSpan(quiet("board sync sender failed", effect)), scope),
+        );
+      // Only a thread with something due by the clock is looked at: a repeat, a renewal, a retry.
       yield* forkParked(
         quiet(
           "board sync timer failed",
           Effect.repeat(
-            Effect.suspend(() =>
-              Effect.forEach([...sessions.keys()], lookAgain, { discard: true }),
-            ),
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              for (const [threadId, session] of sessions) {
+                if (hasDue(session, now)) yield* lookAgain(threadId);
+              }
+            }),
             Schedule.spaced(TICK),
           ),
         ),

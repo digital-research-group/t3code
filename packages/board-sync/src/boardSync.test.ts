@@ -15,6 +15,7 @@ import { statusOfThread } from "./sessionState.ts";
 import {
   dueRenewals,
   dueReports,
+  hasDue,
   holdCard,
   loadSessions,
   newSession,
@@ -377,6 +378,18 @@ describe("what is due to the board", () => {
     expect(takeNotices(session)).toEqual([]);
     setStatus(session, "working", "");
     expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "gone" }]);
+  });
+
+  it("asks for a look by the clock only when a report, a repeat or a renewal is due", () => {
+    const session = held();
+    expect(hasDue(session, 1000)).toBe(true);
+    noteReport(session, "pms", dueReports(session, 1000)[0]!, taken, 1000);
+    expect(hasDue(session, 2000)).toBe(false);
+    expect(hasDue(session, 1000 + REPEAT_REPORT_MS)).toBe(true);
+    setStatus(session, "waiting", "turn");
+    noteReport(session, "pms", dueReports(session, 3000)[0]!, taken, 3000);
+    // A waiting thread owes the board nothing, however long it waits.
+    expect(hasDue(session, 3000 + 10 * RENEW_CLAIM_MS)).toBe(false);
   });
 
   it("keeps held cards across a restart, and reports each once more", () => {

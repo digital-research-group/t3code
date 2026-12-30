@@ -26,6 +26,8 @@ const threadId = ThreadId.make("thread:board-sync");
 /** Messages steered into the thread, and what the board answers to a heartbeat. */
 const told: Array<{ readonly text: string; readonly mode: string }> = [];
 let heartbeat: object = {};
+/** The HTTP status the board answers with. */
+let boardStatus = 200;
 /** The thread's summary as the server holds it; null once the thread is gone. */
 let shell: object | null = { status: "running", pendingRuntimeRequest: null };
 
@@ -73,7 +75,10 @@ const run = (
               ? heartbeat
               : { ok: true };
         const reply = { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
-        return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(reply)));
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(reply), { status: boardStatus }),
+        );
       }),
     );
     const layer = BoardSyncReporter.layer.pipe(
@@ -212,6 +217,30 @@ it.effect("tells a working agent, in fixed words, that a person asked for the ca
       yield* reporter.flush(threadId);
       assert.strictEqual(told.length, 1);
     }),
+  ),
+);
+
+it.effect("gives a board that fails time, then sends the status it missed", () =>
+  run(settings, 0o600, (sent, reporter) =>
+    Effect.gen(function* () {
+      shell = { status: "running", pendingRuntimeRequest: null };
+      yield* reporter.handle(yield* claimEvent);
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 2);
+
+      boardStatus = 500;
+      shell = { status: "completed", pendingRuntimeRequest: null };
+      yield* reporter.flush(threadId);
+      yield* reporter.flush(threadId);
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 3);
+
+      boardStatus = 200;
+      yield* TestClock.adjust("6 seconds");
+      yield* reporter.flush(threadId);
+      assert.strictEqual(sent.length, 4);
+      assert.deepInclude(sent[3]?.args, { state: "waiting", reason: "turn" });
+    }).pipe(Effect.ensuring(Effect.sync(() => void (boardStatus = 200)))),
   ),
 );
 
