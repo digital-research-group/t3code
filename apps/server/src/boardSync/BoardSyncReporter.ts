@@ -147,6 +147,19 @@ export class BoardSyncReporter extends Context.Service<
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     readonly handle: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
     readonly flush: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly settings: Effect.Effect<Record<string, unknown> | undefined>;
+    /** One question to the board, under the same key and pauses as the reports. */
+    readonly ask: (
+      connection: string,
+      tool: string,
+      args: unknown,
+    ) => Effect.Effect<BoardAnswer<Record<string, unknown>>>;
+    /** Every held card the connection can see, as the board's own text, and the board's address. */
+    readonly held: (
+      connection: string,
+    ) => Effect.Effect<BoardAnswer<{ readonly body: string; readonly url: string }>>;
+    /** The threads of this server that hold a card, by the card's key. */
+    readonly holders: Effect.Effect<ReadonlyMap<string, ThreadId>>;
   }
 >()("t3/boardSync/BoardSyncReporter") {}
 
@@ -222,7 +235,7 @@ const make = Effect.gen(function* () {
   // A board that fails is asked again after 5 s, then 10, 20 and so on up to five minutes.
   const noteAnswer = (
     name: string,
-    answer: { readonly kind: string; readonly seconds?: number },
+    answer: { readonly kind: string; readonly seconds?: number; readonly why?: string },
     now: number,
   ) => {
     const known = line(name);
@@ -236,9 +249,11 @@ const make = Effect.gen(function* () {
     } else {
       known.failures = 0;
       known.until = 0;
-      // A refused key may have been replaced: it is read again, but not right after a read.
+      // A refused key may have been replaced: it is read again, but not right after a read. A tool
+      // that the connection was not granted says nothing against its key.
       const kept = connections.get(name);
-      if (answer.kind === "stop" && kept && now - kept.readAt >= KEY_RETRY_MS) {
+      const refused = answer.kind === "stop" && answer.why?.startsWith("refused (");
+      if (refused && kept && now - kept.readAt >= KEY_RETRY_MS) {
         connections.delete(name);
       }
     }
@@ -342,6 +357,40 @@ const make = Effect.gen(function* () {
     );
     noteAnswer(name, answer, yield* Clock.currentTimeMillis);
     return answer;
+  });
+
+  const held: BoardSyncReporter["Service"]["held"] = Effect.fnUntraced(function* (name) {
+    if ((yield* Clock.currentTimeMillis) < line(name).until) {
+      return { kind: "retry", why: "the board is given time" };
+    }
+    const target = yield* connection(name);
+    if (!target) return { kind: "stop", why: "no hook key for this connection" };
+    const answer = yield* http
+      .execute(
+        HttpClientRequest.get(`${target.url}${teamStatusPath([], 0)}`).pipe(
+          HttpClientRequest.bearerToken(target.key),
+        ),
+      )
+      .pipe(
+        Effect.flatMap((response) =>
+          Effect.map(response.text, (body) =>
+            readTeamStatus({
+              status: response.status,
+              body,
+              etag: undefined,
+              retryAfter: response.headers["retry-after"],
+              sentEtag: false,
+            }),
+          ),
+        ),
+        Effect.timeout(CALL_TIMEOUT),
+        Effect.orElseSucceed(() => ({ kind: "retry", why: "no connection" }) as const),
+      );
+    noteAnswer(name, answer, yield* Clock.currentTimeMillis);
+    if (answer.kind === "same") return { kind: "retry", why: "not an answer from the board" };
+    return answer.kind === "ok"
+      ? { kind: "ok", data: { body: answer.data.body, url: target.url } }
+      : answer;
   });
 
   // A card counts only on a board some project is turned on for. The claim names the board when
@@ -783,7 +832,24 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return BoardSyncReporter.of({ start, handle, flush });
+  const holders = Effect.sync(
+    () =>
+      new Map(
+        [...sessions].flatMap(([threadId, session]) =>
+          [...session.cards.values()].map(({ card }) => [card, threadId] as const),
+        ),
+      ),
+  );
+
+  return BoardSyncReporter.of({
+    start,
+    handle,
+    flush,
+    settings: readSettings,
+    ask: call,
+    held,
+    holders,
+  });
 });
 
 export const layer = Layer.effect(BoardSyncReporter, make);

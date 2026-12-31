@@ -61,6 +61,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { BoardListResult } from "./board.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -791,6 +792,7 @@ export const WS_METHODS = {
   issuesSetState: "issues.setState",
   issuesReact: "issues.react",
   issuesLinkedThreads: "issues.linkedThreads",
+  boardsList: "boards.list",
   issueTrackersList: "issueTrackers.list",
   issueTrackersConnect: "issueTrackers.connect",
   issueTrackersBindProject: "issueTrackers.bindProject",
@@ -1721,6 +1723,13 @@ const IssueTrackerRpcError = Schema.Union([
   IssueTrackerConnectionError,
   EnvironmentAuthorizationError,
 ]);
+
+/** The boards that projects on this server sync with, and the tasks on them. */
+const WsBoardsListRpc = Rpc.make(WS_METHODS.boardsList, {
+  payload: Schema.Struct({}),
+  success: BoardListResult,
+  error: EnvironmentAuthorizationError,
+});
 
 /** Every standalone tracker this server ships, each with its connection probed afresh. */
 const WsIssueTrackersListRpc = Rpc.make(WS_METHODS.issueTrackersList, {
@@ -2819,6 +2828,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersListRpc,
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
+  WsBoardsListRpc,
   WsGuestShareCreateRpc,
   WsServerProbeRpc,
   WsServerGetConfigRpc,

@@ -28,6 +28,8 @@ const told: Array<{ readonly text: string; readonly mode: string }> = [];
 let heartbeat: object = {};
 /** The HTTP status the board answers with. */
 let boardStatus = 200;
+/** A tool this connection was not granted. */
+let missingTool = "";
 /** What the board answers to a report, when a test plays the board's own rules. */
 let reportAnswer: ((args: Record<string, unknown>) => object) | undefined;
 /** The thread's summary as the server holds it; null once the thread is gone. */
@@ -80,7 +82,10 @@ const run = (
               : params.name === "report_session" && reportAnswer
                 ? reportAnswer(params.arguments)
                 : { ok: true };
-        const reply = { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
+        const reply =
+          params.name === missingTool
+            ? { error: { code: -32602, message: "Tool not available" } }
+            : { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
         return HttpClientResponse.fromWeb(
           request,
           new Response(JSON.stringify(reply), { status: boardStatus }),
@@ -365,3 +370,21 @@ it("never guesses at a connection that belongs to a desktop profile", () => {
   assert.strictEqual(name({ connections }, "desktop", "claudeAgent"), undefined);
   assert.strictEqual(name({ connections: { one: { any: true } } }, "other", undefined), "one");
 });
+
+it.effect("keeps its key when the connection was not granted a tool", () =>
+  run(
+    (keyFile) => ({ connections: { DRG: { url: "https://board.test/api", file: keyFile } } }),
+    0o600,
+    (sent, reporter, directory) =>
+      Effect.gen(function* () {
+        missingTool = "get_board";
+        yield* reporter.ask("DRG", "team_status", {});
+        // From here on a key that was let go could not be read again.
+        yield* (yield* FileSystem.FileSystem).remove(`${directory}/hook.key`);
+        yield* TestClock.adjust("2 minutes");
+        assert.strictEqual((yield* reporter.ask("DRG", "get_board", {})).kind, "stop");
+        assert.strictEqual((yield* reporter.ask("DRG", "next_work", {})).kind, "ok");
+        assert.strictEqual(sent.length, 3);
+      }).pipe(Effect.orDie, Effect.ensuring(Effect.sync(() => void (missingTool = "")))),
+  ),
+);
