@@ -164,11 +164,16 @@ const make = Effect.gen(function* () {
   const isNew = (at: DateTime.Utc) => DateTime.isGreaterThanOrEqualTo(at, since);
 
   const stateFile = path.join((yield* ServerConfig.ServerConfig).stateDir, "board-sync.json");
-  const sessions = loadSessions(
-    yield* fileSystem.readFileString(stateFile).pipe(Effect.orElseSucceed(() => "[]")),
-    yield* Clock.currentTimeMillis,
-  ) as Map<ThreadId, TrackedSession>;
-  let saved = saveSessions(sessions);
+  const savedText = yield* fileSystem
+    .readFileString(stateFile)
+    .pipe(Effect.orElseSucceed(() => "[]"));
+  const sessions = loadSessions(savedText, yield* Clock.currentTimeMillis) as Map<
+    ThreadId,
+    TrackedSession
+  >;
+  // What the file holds, so the newer generation a restart counts under is written with the
+  // first report and the next restart counts on from it.
+  let saved = savedText;
   // Written only when a card was taken or given up, never for a status.
   const save = Effect.suspend(() => {
     const contents = saveSessions(sessions);

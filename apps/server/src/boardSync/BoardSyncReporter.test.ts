@@ -28,6 +28,8 @@ const told: Array<{ readonly text: string; readonly mode: string }> = [];
 let heartbeat: object = {};
 /** The HTTP status the board answers with. */
 let boardStatus = 200;
+/** What the board answers to a report, when a test plays the board's own rules. */
+let reportAnswer: ((args: Record<string, unknown>) => object) | undefined;
 /** The thread's summary as the server holds it; null once the thread is gone. */
 let shell: object | null = { status: "running", pendingRuntimeRequest: null };
 
@@ -45,6 +47,8 @@ const run = (
     reporter: BoardSyncReporter.BoardSyncReporter["Service"],
     stateDir: string,
   ) => Effect.Effect<void, never, FileSystem.FileSystem>,
+  /** Where the server keeps its state, for a server that starts again where another stopped. */
+  stateDirectory?: string,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -73,7 +77,9 @@ const run = (
             ? { cards: [{ key: "DRG-12", label: "main-s1" }] }
             : params.name === "heartbeat"
               ? heartbeat
-              : { ok: true };
+              : params.name === "report_session" && reportAnswer
+                ? reportAnswer(params.arguments)
+                : { ok: true };
         const reply = { result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
         return HttpClientResponse.fromWeb(
           request,
@@ -91,7 +97,7 @@ const run = (
       Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
       Layer.provide(
         Layer.succeed(ServerConfig.ServerConfig, {
-          stateDir: directory,
+          stateDir: stateDirectory ?? directory,
         } as unknown as ServerConfig.ServerConfig["Service"]),
       ),
       Layer.provide(
@@ -217,6 +223,64 @@ it.effect("tells a working agent, in fixed words, that a person asked for the ca
       yield* reporter.flush(threadId);
       assert.strictEqual(told.length, 1);
     }),
+  ),
+);
+
+it.effect("is taken by the board again after each restart, with no second claim", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const stateDirectory = yield* fileSystem.makeTempDirectoryScoped();
+    // As the board does: a report that is not newer than the one it holds is dropped as stale.
+    let newest = 0;
+    let shown = "";
+    reportAnswer = (args) => {
+      const order = Number(args.generation) * 1000 + Number(args.seq);
+      if (order <= newest) return { ok: true, stale: true };
+      newest = order;
+      shown = String(args.state);
+      return { ok: true };
+    };
+    shell = { status: "running", pendingRuntimeRequest: null };
+    yield* run(
+      settings,
+      0o600,
+      (_sent, reporter) =>
+        Effect.gen(function* () {
+          yield* reporter.handle(yield* claimEvent);
+          yield* reporter.flush(threadId);
+          yield* TestClock.adjust("6 minutes");
+          yield* reporter.flush(threadId);
+          assert.strictEqual(shown, "working");
+        }),
+      stateDirectory,
+    );
+    // Every test clock starts at zero, as a computer whose clock was set back would.
+    for (const [status, want] of [
+      ["completed", "waiting"],
+      ["running", "working"],
+      ["completed", "waiting"],
+    ] as const) {
+      shell = { status, pendingRuntimeRequest: null };
+      yield* run(
+        settings,
+        0o600,
+        (sent, reporter) =>
+          Effect.gen(function* () {
+            yield* reporter.flush(threadId);
+            yield* reporter.flush(threadId);
+            assert.strictEqual(shown, want);
+            assert.deepStrictEqual(
+              sent.map((call) => call.tool),
+              ["report_session"],
+            );
+          }),
+        stateDirectory,
+      );
+    }
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => void (reportAnswer = undefined))),
+    Effect.scoped,
+    Effect.provide(NodeServices.layer),
   ),
 );
 
