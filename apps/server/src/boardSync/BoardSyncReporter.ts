@@ -92,7 +92,9 @@ interface Line {
   /** Nothing is sent before this time: the board asked to wait, or did not answer. */
   until: number;
   failures: number;
+  /** Looks have their own pause: a board that cannot hold one open still takes reports. */
   looksOffUntil: number;
+  lookFailures: number;
   fastLooks: number;
   look: { readonly path: string; readonly etag: string } | undefined;
 }
@@ -204,6 +206,7 @@ const make = Effect.gen(function* () {
         until: 0,
         failures: 0,
         looksOffUntil: 0,
+        lookFailures: 0,
         fastLooks: 0,
         look: undefined,
       };
@@ -442,10 +445,23 @@ const make = Effect.gen(function* () {
     );
     const now = yield* Clock.currentTimeMillis;
     const held = now - startedAt >= HELD_AT_LEAST_MS;
+    if (answer.kind === "retry") {
+      known.looksOffUntil =
+        now + Math.min(FIRST_RETRY_MS * 2 ** known.lookFailures, LONGEST_RETRY_MS);
+      known.lookFailures += 1;
+      return "off" as const;
+    }
+    known.lookFailures = 0;
     if (answer.kind === "same") return held ? ("held" as const) : ("fast" as const);
-    noteAnswer(name, answer, now);
-    if (answer.kind === "stop") known.looksOffUntil = now + LOOKS_OFF_MS;
-    if (answer.kind !== "ok") return "off" as const;
+    if (answer.kind === "wait") {
+      known.looksOffUntil = now + Math.min(answer.seconds, 300) * 1000;
+      return "off" as const;
+    }
+    if (answer.kind === "stop") {
+      noteAnswer(name, answer, now);
+      known.looksOffUntil = now + LOOKS_OFF_MS;
+      return "off" as const;
+    }
     known.look = { path, etag: answer.data.etag };
     for (const [threadId, session] of sessions) {
       const looks = readLook(answer.data.body, watchedCards(session, name)) ?? [];
@@ -567,10 +583,21 @@ const make = Effect.gen(function* () {
           yield* Effect.sleep(known.until - now);
           continue;
         }
-        const [threadId] = known.pending;
-        if (threadId === undefined) return;
-        const gap = THREAD_GAP_MS - (now - (flushedAt.get(threadId) ?? -THREAD_GAP_MS));
-        if (gap > 0) yield* Effect.sleep(gap);
+        // The first thread whose turn it is; one read a moment ago does not hold up the others.
+        let threadId: ThreadId | undefined;
+        let gap = THREAD_GAP_MS;
+        for (const waiting of known.pending) {
+          const left = THREAD_GAP_MS - (now - (flushedAt.get(waiting) ?? -THREAD_GAP_MS));
+          if (left <= 0) {
+            threadId = waiting;
+            break;
+          }
+          gap = Math.min(gap, left);
+        }
+        if (threadId === undefined) {
+          yield* Effect.sleep(gap);
+          continue;
+        }
         known.pending.delete(threadId);
         flushedAt.set(threadId, yield* Clock.currentTimeMillis);
         yield* flushLine(threadId, name).pipe(

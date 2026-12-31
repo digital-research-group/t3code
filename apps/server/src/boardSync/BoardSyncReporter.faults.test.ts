@@ -254,6 +254,45 @@ it.effect("takes the event stream up again when it ends, and catches up on what 
   ),
 );
 
+it.effect("reports a status at once while the board cannot hold a look open", () =>
+  scenario((world, reporter) =>
+    Effect.gen(function* () {
+      yield* reporter.start();
+      world.answer = (call) => (call.tool === "look" ? { status: 502 } : undefined);
+      yield* Queue.offer(world.events, yield* claim(A));
+      yield* advance(300);
+      world.shells.set(A, idle);
+      yield* Queue.offer(world.events, updated(A));
+      yield* advance(1);
+      assert.strictEqual(reports(world).at(-1)?.state, "waiting");
+      // A failing look is tried again after 5 s, then twice as long each time.
+      assert.isBelow(world.calls.filter((call) => call.tool === "look").length, 10);
+    }),
+  ),
+);
+
+it.effect("does not hold up one thread's status behind another thread's busy turn", () =>
+  scenario((world, reporter) =>
+    Effect.gen(function* () {
+      yield* reporter.start();
+      yield* Queue.offer(world.events, yield* claim(A));
+      yield* Queue.offer(world.events, yield* claim(B));
+      yield* advance(10);
+      // A's turn sends events all the time; B stops in the middle of it.
+      yield* Queue.offer(world.events, updated(A));
+      yield* settle;
+      yield* TestClock.adjust("100 millis");
+      yield* Queue.offer(world.events, updated(A));
+      world.shells.set(B, idle);
+      yield* Queue.offer(world.events, updated(B));
+      yield* settle;
+      yield* TestClock.adjust("50 millis");
+      yield* settle;
+      assert.deepInclude(reports(world).at(-1), { label: "label-thread:b", state: "waiting" });
+    }),
+  ),
+);
+
 it.effect("says that a deleted thread ended even when the first try fails", () =>
   scenario((world, reporter) =>
     Effect.gen(function* () {
