@@ -37,7 +37,6 @@ import { readLook } from "@t3tools/board-sync/watch";
 import { cardNotice, NOT_TURNED_ON } from "@t3tools/board-sync/words";
 import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -66,6 +65,7 @@ const KEYCHAIN_ITEM = /^[\w.@ -]{1,100}$/;
 const SECURITY = "/usr/bin/security";
 const CALL_TIMEOUT = "20 seconds";
 const TICK = "30 seconds";
+const RESUBSCRIBE = "5 seconds";
 // The board holds a look open this long and answers at once when a card changes. One that does
 // not hold it answers at once every time, and is then asked every ten seconds.
 const HOLD_SECONDS = 20;
@@ -180,7 +180,12 @@ const make = Effect.gen(function* () {
       ),
     );
   });
-  const instances = new Map<ThreadId, ProviderInstanceId>();
+  /** Read when a card is claimed, so it is right after a restart too. */
+  const instanceOf = (threadId: ThreadId) =>
+    projections.getThreadShell(threadId).pipe(
+      Effect.map((shell) => shell?.providerInstanceId),
+      Effect.orElseSucceed(() => undefined),
+    );
   /** Tool items already read, so a later update of the same item is not a second claim. */
   const seenItems = new Set<string>();
   /** Threads deleted while they held a card: their last report says so. */
@@ -616,13 +621,12 @@ const make = Effect.gen(function* () {
     },
   );
 
-  // Runs for every domain event, token deltas included. An event only says that a thread which
+  // Runs for every event of the reactor stream. An event only says that a thread which
   // holds a card may have changed; the status itself is read from the thread's summary when the
   // sender gets to it. Only a claim does I/O here.
   const handle: BoardSyncReporter["Service"]["handle"] = Effect.fnUntraced(function* (event) {
     switch (event.type) {
       case "run.updated":
-        instances.set(event.threadId, event.payload.providerInstanceId);
         return yield* lookAgain(event.threadId);
       case "turn-item.updated": {
         const item = event.payload;
@@ -639,7 +643,7 @@ const make = Effect.gen(function* () {
           if (!settings) return;
           const name =
             settings &&
-            connectionName(settings, reading.claim.connector, instances.get(event.threadId));
+            connectionName(settings, reading.claim.connector, yield* instanceOf(event.threadId));
           if (!name) {
             yield* Effect.logInfo("board sync: a card was claimed through no known connection", {
               threadId: event.threadId,
@@ -706,10 +710,23 @@ const make = Effect.gen(function* () {
           ? Effect.asVoid(Effect.forkIn(work, scope))
           : work;
       };
+      // Streaming text never reaches this stream. Should it end, it is taken up again, and every
+      // thread is looked at once for what was missed in between.
+      const events = Effect.suspend(() =>
+        Effect.forEach([...sessions.keys()], lookAgain, { discard: true }),
+      ).pipe(
+        Effect.andThen(
+          Stream.runForEach(
+            Stream.suspend(() => engine.streamReactorEvents("withTurnItems")),
+            handled,
+          ),
+        ),
+      );
       yield* forkParked(
-        quiet(
-          "board sync event stream failed",
-          Stream.runForEach(engine.streamDomainEvents, handled),
+        Effect.forever(
+          quiet("board sync event stream failed", events).pipe(
+            Effect.andThen(Effect.sleep(RESUBSCRIBE)),
+          ),
         ),
       );
       launch = (effect) =>

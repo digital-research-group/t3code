@@ -36,6 +36,8 @@ interface World {
   onShell: (threadId: string) => Effect.Effect<void>;
   steerFails: boolean;
   readonly events: Queue.Queue<OrchestrationV2DomainEvent>;
+  /** The event stream the reporter subscribes to, counted so a test can make one fail. */
+  stream: () => Stream.Stream<OrchestrationV2DomainEvent, string>;
 }
 
 const running = { status: "running", pendingRuntimeRequest: null };
@@ -81,6 +83,7 @@ const scenario = (
       onShell: () => Effect.void,
       steerFails: false,
       events: yield* Queue.unbounded<OrchestrationV2DomainEvent>(),
+      stream: () => Stream.fromQueue(world.events),
     };
     const http = HttpClient.make((request) =>
       Effect.suspend(() => {
@@ -112,7 +115,7 @@ const scenario = (
       Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
       Layer.provide(
         Layer.succeed(Orchestrator.OrchestratorV2, {
-          streamDomainEvents: Stream.fromQueue(world.events),
+          streamReactorEvents: () => world.stream(),
         } as unknown as Orchestrator.OrchestratorV2["Service"]),
       ),
       Layer.provide(
@@ -222,6 +225,31 @@ it.effect("goes on after a fault nobody expected", () =>
       yield* Queue.offer(world.events, yield* claim(B));
       yield* advance(60);
       assert.isTrue(reports(world).some((report) => report.label === "label-thread:b"));
+    }),
+  ),
+);
+
+it.effect("takes the event stream up again when it ends, and catches up on what it missed", () =>
+  scenario((world, reporter) =>
+    Effect.gen(function* () {
+      let subscriptions = 0;
+      const first = yield* claim(A);
+      world.stream = () => {
+        subscriptions += 1;
+        return subscriptions === 1
+          ? Stream.concat(Stream.make(first), Stream.fail("a database hiccup"))
+          : Stream.fromQueue(world.events);
+      };
+      yield* reporter.start();
+      yield* advance(1);
+      // The stream has ended with an error, and the status changes while nobody listens.
+      world.shells.set(A, idle);
+      yield* advance(20);
+      assert.strictEqual(subscriptions, 2);
+      assert.deepStrictEqual(
+        reports(world).map((report) => report.state),
+        ["working", "waiting"],
+      );
     }),
   ),
 );

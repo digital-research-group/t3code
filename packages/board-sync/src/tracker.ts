@@ -16,6 +16,8 @@ export const REPEAT_REPORT_MS = 300_000;
 export const CLAIM_LASTS_MS = 7_200_000;
 export const RENEW_CLAIM_MS = 600_000;
 export const RETRY_REFUSED_MS = 600_000;
+/** One refusal may be a slip of the board's, so the first is tried again soon. */
+export const FIRST_REFUSAL_MS = 30_000;
 export const STALE_RETRY_MS = 60_000;
 // A change on the board this soon after the agent's own call there is taken for its own.
 export const OWN_CHANGE_MS = 90_000;
@@ -28,8 +30,10 @@ export interface HeldCard {
   sent: number;
   sentAt: number;
   renewedAt: number;
-  /** The board refused this card; nothing is sent until `RETRY_REFUSED_MS` has passed. */
+  /** The board refused this card at this time; nothing is sent until `retryAt`. */
   offAt: number | undefined;
+  /** Refusals in a row. From the second on the agent has been told that the board is quiet. */
+  refusals: number;
   /** What the last look at the board showed for this card. */
   saw: string;
   askedBack: boolean;
@@ -95,6 +99,7 @@ export function holdCard(
     sentAt: 0,
     renewedAt: now,
     offAt: undefined,
+    refusals: 0,
     saw: "",
     askedBack: false,
   });
@@ -110,6 +115,9 @@ export function letGo(session: TrackedSession, claim: Claim, connection: string)
   if (session.cards.get(id)?.label === claim.label) session.cards.delete(id);
 }
 
+const retryAt = (card: HeldCard) =>
+  (card.offAt ?? 0) + (card.refusals <= 1 ? FIRST_REFUSAL_MS : RETRY_REFUSED_MS);
+
 /** Marks every held card as unreported, for a call that may have given one back. */
 export function askAgain(session: TrackedSession): void {
   if (session.cards.size > 0) session.seq += 1;
@@ -120,7 +128,7 @@ export function dueReports(session: TrackedSession, now: number): ReadonlyArray<
   if (state === "") return [];
   const live: HeldCard[] = [];
   for (const card of session.cards.values()) {
-    if (card.offAt !== undefined && now - card.offAt >= RETRY_REFUSED_MS) {
+    if (card.offAt !== undefined && now >= retryAt(card)) {
       card.offAt = undefined;
       card.sent = -1;
     }
@@ -183,9 +191,14 @@ export function noteReport(
       }
       if (sent.seq > card.sent) card.sent = sent.seq;
       card.sentAt = now;
+      if (card.refusals > 1) session.notices.push({ card: card.card, notice: "back" });
+      card.refusals = 0;
       return "kept";
     case "stop":
       card.offAt = now;
+      card.refusals += 1;
+      // Said once, when the second try in a row is refused too.
+      if (card.refusals === 2) session.notices.push({ card: card.card, notice: "quiet" });
       return "refused";
     default:
       return "unsent";
@@ -198,7 +211,7 @@ export function hasDue(session: TrackedSession, now: number): boolean {
   if (session.cards.size === 0 || (working && session.notices.length > 0)) return true;
   for (const card of session.cards.values()) {
     if (card.offAt !== undefined) {
-      if (now - card.offAt >= RETRY_REFUSED_MS) return true;
+      if (now >= retryAt(card)) return true;
     } else if (
       card.sent < session.seq ||
       (working && (now - card.sentAt >= REPEAT_REPORT_MS || now - card.renewedAt >= RENEW_CLAIM_MS))
@@ -357,6 +370,7 @@ export function loadSessions(text: string, now: number): Map<string, TrackedSess
         // Kept, so a claim that runs out after a restart is still known to have run out.
         renewedAt: typeof card.renewedAt === "number" ? Math.min(card.renewedAt, now) : now,
         offAt: undefined,
+        refusals: 0,
         saw: "",
         askedBack: false,
       });

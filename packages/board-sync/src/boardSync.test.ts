@@ -15,6 +15,7 @@ import { statusOfThread } from "./sessionState.ts";
 import {
   CLAIM_LASTS_MS,
   dueRenewals,
+  FIRST_REFUSAL_MS,
   dueReports,
   hasDue,
   holdCard,
@@ -311,15 +312,21 @@ describe("what is due to the board", () => {
     expect(dueReports(session, 100_003)).toEqual([]);
   });
 
-  it("leaves a refused card alone for ten minutes, then tries it again", () => {
+  it("tries a refused card again soon, then every ten minutes, and says when it is quiet", () => {
+    const refused = { kind: "stop", why: "refused (403)" } as const;
     const session = held();
     const [report] = dueReports(session, 1000);
-    expect(noteReport(session, "pms", report!, { kind: "stop", why: "refused (403)" }, 1000)).toBe(
-      "refused",
-    );
-    setStatus(session, "waiting", "turn");
+    expect(noteReport(session, "pms", report!, refused, 1000)).toBe("refused");
     expect(dueReports(session, 2000)).toEqual([]);
-    expect(dueReports(session, 1000 + RETRY_REFUSED_MS)).toHaveLength(1);
+    expect(takeNotices(session)).toEqual([]);
+    const soon = 1000 + FIRST_REFUSAL_MS;
+    expect(hasDue(session, soon)).toBe(true);
+    noteReport(session, "pms", dueReports(session, soon)[0]!, refused, soon);
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "quiet" }]);
+    expect(dueReports(session, soon + FIRST_REFUSAL_MS)).toEqual([]);
+    const later = soon + RETRY_REFUSED_MS;
+    noteReport(session, "pms", dueReports(session, later)[0]!, taken, later);
+    expect(takeNotices(session)).toEqual([{ card: "DRG-12", notice: "back" }]);
   });
 
   it("renews a claim every ten minutes while working, and drops one taken over", () => {

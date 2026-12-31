@@ -85,7 +85,7 @@ const run = (
       Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
       Layer.provide(
         Layer.succeed(Orchestrator.OrchestratorV2, {
-          streamDomainEvents: Stream.empty,
+          streamReactorEvents: () => Stream.never,
         } as unknown as Orchestrator.OrchestratorV2["Service"]),
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, { TEAM_REPORT_CONFIG: settingsFile })),
